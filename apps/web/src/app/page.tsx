@@ -328,6 +328,110 @@ export default function HomePage() {
   const activeJobStatus = activeJob?.status ?? null;
   const activeProjectId = projectDetails?.project.id ?? null;
 
+  const handleTerminalJob = useCallback(
+    async (projectId: string, job: RenderJob) => {
+      try {
+        const refreshed = await fetchProject(projectId);
+        if (activeProjectIdRef.current !== projectId) return;
+
+        setProjectDetails(refreshed);
+        setActiveJob(job);
+
+        if (job.status === "succeeded") {
+          setCurrentTimeSec(0);
+          setIsPlaying(false);
+
+          if (job.kind === "export") {
+            setExportJob(job);
+            setInteractionState("completed");
+            setHistory((prev) => [
+              ...prev,
+              {
+                id: job.id,
+                userText: "Export MP4",
+                status: "completed",
+                bullets: ["Exported faststart H.264/AAC MP4 ready for download."],
+                revisionNumber: refreshed.project.activeRevisionNumber,
+                timestamp: new Date().toISOString(),
+              },
+            ]);
+            speakConcise("Export ready for download.");
+          } else {
+            setExportJob(null);
+            setInteractionState("completed");
+            setCommandText("");
+            setTranscriptMeta(null);
+            setPendingProposal(null);
+            const bullets =
+              job.operations.length > 0
+                ? job.operations.map(formatOperationBullet)
+                : [refreshed.activeRevision.summary];
+            const userText =
+              pendingCommandLabelRef.current ||
+              job.commandText ||
+              refreshed.activeRevision.summary;
+            pendingCommandLabelRef.current = null;
+            setHistory((prev) => [
+              ...prev,
+              {
+                id: job.id,
+                userText,
+                status: "completed",
+                bullets,
+                revisionNumber: refreshed.activeRevision.revisionNumber,
+                timestamp: new Date().toISOString(),
+              },
+            ]);
+            speakConcise(bullets.join(" "));
+          }
+        } else if (job.status === "cancelled") {
+          setActiveJob(null);
+          setInteractionState("ready");
+          pendingCommandLabelRef.current = null;
+          setHistory((prev) => [
+            ...prev,
+            {
+              id: job.id,
+              userText: job.commandText || "Edit request",
+              status: "clarification",
+              message: "Render cancelled. Active revision preserved.",
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+        } else if (job.status === "failed") {
+          const errMsg =
+            job.error ||
+            "FFmpeg render failed. Previous valid revision was preserved.";
+          setEditError(errMsg);
+          setInteractionState("failed");
+          const userText =
+            pendingCommandLabelRef.current ||
+            job.commandText ||
+            "Edit request";
+          pendingCommandLabelRef.current = null;
+          setHistory((prev) => [
+            ...prev,
+            {
+              id: job.id,
+              userText,
+              status: "failed",
+              message: errMsg,
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+        }
+      } catch (err) {
+        if (activeProjectIdRef.current !== projectId) return;
+        setActiveJob(job);
+        setEditError(
+          err instanceof Error ? err.message : "Failed to refresh project after render.",
+        );
+        setInteractionState("failed");
+      }
+    },
+    [speakConcise],
+  );
+
   useEffect(() => {
     if (
       !activeJobId ||
@@ -340,108 +444,25 @@ export default function HomePage() {
     const projectId = activeProjectId;
     const jobId = activeJobId;
     let cancelled = false;
+    let settled = false;
 
     const timer = setInterval(() => {
+      if (cancelled || settled) return;
       void pollRenderJob(projectId, jobId)
-        .then(async (res) => {
-          if (cancelled) return;
-          setActiveJob(res.job);
+        .then((res) => {
+          if (cancelled || settled) return;
 
-          if (res.job.status === "succeeded") {
-            const refreshed = await fetchProject(projectId);
-            if (cancelled) return;
-            setProjectDetails(refreshed);
-            setCurrentTimeSec(0);
-            setIsPlaying(false);
-
-            if (res.job.kind === "export") {
-              setExportJob(res.job);
-              setInteractionState("completed");
-              setHistory((prev) => [
-                ...prev,
-                {
-                  id: res.job.id,
-                  userText: "Export MP4",
-                  status: "completed",
-                  bullets: ["Exported faststart H.264/AAC MP4 ready for download."],
-                  revisionNumber: refreshed.project.activeRevisionNumber,
-                  timestamp: new Date().toISOString(),
-                },
-              ]);
-              speakConcise("Export ready for download.");
-            } else {
-              setExportJob(null);
-              setInteractionState("completed");
-              setCommandText("");
-              setTranscriptMeta(null);
-              setPendingProposal(null);
-              const bullets =
-                res.job.operations.length > 0
-                  ? res.job.operations.map(formatOperationBullet)
-                  : [refreshed.activeRevision.summary];
-              const userText =
-                pendingCommandLabelRef.current ||
-                res.job.commandText ||
-                refreshed.activeRevision.summary;
-              pendingCommandLabelRef.current = null;
-              setHistory((prev) => [
-                ...prev,
-                {
-                  id: res.job.id,
-                  userText,
-                  status: "completed",
-                  bullets,
-                  revisionNumber: refreshed.activeRevision.revisionNumber,
-                  timestamp: new Date().toISOString(),
-                },
-              ]);
-              speakConcise(bullets.join(" "));
-            }
-          } else if (res.job.status === "cancelled") {
-            const refreshed = await fetchProject(projectId);
-            if (cancelled) return;
-            setProjectDetails(refreshed);
-            setActiveJob(null);
-            setInteractionState("ready");
-            pendingCommandLabelRef.current = null;
-            setHistory((prev) => [
-              ...prev,
-              {
-                id: res.job.id,
-                userText: res.job.commandText || "Edit request",
-                status: "clarification",
-                message: "Render cancelled. Active revision preserved.",
-                timestamp: new Date().toISOString(),
-              },
-            ]);
-          } else if (res.job.status === "failed") {
-            const refreshed = await fetchProject(projectId);
-            if (cancelled) return;
-            setProjectDetails(refreshed);
-            const errMsg =
-              res.job.error ||
-              "FFmpeg render failed. Previous valid revision was preserved.";
-            setEditError(errMsg);
-            setInteractionState("failed");
-            const userText =
-              pendingCommandLabelRef.current ||
-              res.job.commandText ||
-              "Edit request";
-            pendingCommandLabelRef.current = null;
-            setHistory((prev) => [
-              ...prev,
-              {
-                id: res.job.id,
-                userText,
-                status: "failed",
-                message: errMsg,
-                timestamp: new Date().toISOString(),
-              },
-            ]);
+          if (res.job.status === "queued" || res.job.status === "running") {
+            setActiveJob(res.job);
+            return;
           }
+
+          settled = true;
+          clearInterval(timer);
+          void handleTerminalJob(projectId, res.job);
         })
         .catch((err: unknown) => {
-          if (cancelled) return;
+          if (cancelled || settled) return;
           setEditError(
             err instanceof Error ? err.message : "Failed to poll render status.",
           );
@@ -453,7 +474,7 @@ export default function HomePage() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeJobId, activeJobStatus, activeProjectId, speakConcise]);
+  }, [activeJobId, activeJobStatus, activeProjectId, handleTerminalJob]);
 
   // Cleanup microphone & timers on unmount
   useEffect(() => {
