@@ -263,3 +263,26 @@ export async function pollRenderJob(
     activeRevision: ProjectRevision | null;
   };
 }
+
+export async function cancelRenderJob(
+  projectId: string,
+  jobId: string,
+): Promise<{
+  job: RenderJob;
+  project: Project | null;
+  activeRevision: ProjectRevision | null;
+}> {
+  const res = await fetch(`${getApiBaseUrl()}/api/projects/${projectId}/jobs/${jobId}/cancel`, {
+    method: "POST",
+  });
+
+  if (!res.ok) {
+    throw await parseErrorResponse(res, "Failed to cancel render job.");
+  }
+
+  return (await res.json()) as {
+    job: RenderJob;
+    project: Project | null;
+    activeRevision: ProjectRevision | null;
+  };
+}

@@ -25,6 +25,7 @@ import {
   ApiRequestError,
   applyProjectCommand,
   applyProjectOperations,
+  cancelRenderJob,
   createOrLoadProject,
   fetchHealth,
   fetchProject,
@@ -104,6 +105,8 @@ export default function HomePage() {
   const recordingSessionRef = useRef(0);
   const spokenFeedbackRef = useRef(spokenFeedbackEnabled);
   spokenFeedbackRef.current = spokenFeedbackEnabled;
+  const activeProjectIdRef = useRef<string | null>(null);
+  activeProjectIdRef.current = projectDetails?.project.id ?? null;
 
   const selectedVideo =
     videos.find((v) => v.id === selectedVideoId) ?? videos[0] ?? null;
@@ -111,8 +114,8 @@ export default function HomePage() {
   const activeMetadata =
     activeRevision?.metadata ?? selectedVideo?.metadata ?? null;
 
+  const isPlanning = interactionState === "planning";
   const isRendering =
-    interactionState === "planning" ||
     interactionState === "rendering" ||
     activeJob?.status === "queued" ||
     activeJob?.status === "running" ||
@@ -234,6 +237,47 @@ export default function HomePage() {
     }
   }, [selectedVideo?.id, loadProjectForVideo]);
 
+  const runDeferredPlan = useCallback(async (projectId: string, command: string) => {
+    setInteractionState("planning");
+    try {
+      const plan = await planProjectCommand(projectId, command);
+      if (activeProjectIdRef.current !== projectId) return;
+      if (plan.status === "clarification_needed") {
+        const msg = plan.clarification || plan.explanation;
+        setInteractionState("clarification_required");
+        setHistory((prev) => [
+          ...prev,
+          {
+            id: `clarify-${Date.now()}`,
+            userText: command,
+            status: "clarification",
+            message: msg,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+      } else {
+        setPendingProposal({ commandText: command, plan });
+        setInteractionState("awaiting_confirmation");
+      }
+    } catch (err) {
+      if (activeProjectIdRef.current !== projectId) return;
+      const msg =
+        err instanceof Error ? err.message : "Failed to plan editing command.";
+      setEditError(msg);
+      setInteractionState("failed");
+      setHistory((prev) => [
+        ...prev,
+        {
+          id: `plan-err-${Date.now()}`,
+          userText: command,
+          status: "failed",
+          message: msg,
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+    }
+  }, []);
+
   // Poll uploaded-video transcript when processing
   const transcriptVideoId = selectedVideo?.id ?? null;
   const transcriptStatus = videoTranscript?.status ?? null;
@@ -244,42 +288,26 @@ export default function HomePage() {
     }
 
     let cancelled = false;
+    let settled = false;
     const timer = setInterval(() => {
+      if (settled || cancelled) return;
       void fetchVideoTranscript(transcriptVideoId)
-        .then(async (res) => {
-          if (cancelled) return;
+        .then((res) => {
+          if (cancelled || settled) return;
           setVideoTranscript(res.transcript);
 
           if (res.transcript.status === "completed") {
+            settled = true;
+            clearInterval(timer);
             setIsTranscribingVideo(false);
             const deferred = deferredCommandRef.current;
             if (deferred) {
               deferredCommandRef.current = null;
-              setInteractionState("planning");
-              const plan = await planProjectCommand(
-                deferred.projectId,
-                deferred.command,
-              );
-              if (cancelled) return;
-              if (plan.status === "clarification_needed") {
-                const msg = plan.clarification || plan.explanation;
-                setInteractionState("clarification_required");
-                setHistory((prev) => [
-                  ...prev,
-                  {
-                    id: `clarify-${Date.now()}`,
-                    userText: deferred.command,
-                    status: "clarification",
-                    message: msg,
-                    timestamp: new Date().toISOString(),
-                  },
-                ]);
-              } else {
-                setPendingProposal({ commandText: deferred.command, plan });
-                setInteractionState("awaiting_confirmation");
-              }
+              void runDeferredPlan(deferred.projectId, deferred.command);
             }
           } else if (res.transcript.status === "failed") {
+            settled = true;
+            clearInterval(timer);
             setIsTranscribingVideo(false);
             deferredCommandRef.current = null;
             setInteractionState("failed");
@@ -293,7 +321,7 @@ export default function HomePage() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [transcriptVideoId, transcriptStatus]);
+  }, [transcriptVideoId, transcriptStatus, runDeferredPlan]);
 
   // Poll active edit / export render job
   const activeJobId = activeJob?.id ?? null;
@@ -317,11 +345,7 @@ export default function HomePage() {
       void pollRenderJob(projectId, jobId)
         .then(async (res) => {
           if (cancelled) return;
-          setActiveJob((prev) =>
-            prev && prev.id === res.job.id && prev.status === res.job.status
-              ? prev
-              : res.job,
-          );
+          setActiveJob(res.job);
 
           if (res.job.status === "succeeded") {
             const refreshed = await fetchProject(projectId);
@@ -373,6 +397,23 @@ export default function HomePage() {
               ]);
               speakConcise(bullets.join(" "));
             }
+          } else if (res.job.status === "cancelled") {
+            const refreshed = await fetchProject(projectId);
+            if (cancelled) return;
+            setProjectDetails(refreshed);
+            setActiveJob(null);
+            setInteractionState("ready");
+            pendingCommandLabelRef.current = null;
+            setHistory((prev) => [
+              ...prev,
+              {
+                id: res.job.id,
+                userText: res.job.commandText || "Edit request",
+                status: "clarification",
+                message: "Render cancelled. Active revision preserved.",
+                timestamp: new Date().toISOString(),
+              },
+            ]);
           } else if (res.job.status === "failed") {
             const refreshed = await fetchProject(projectId);
             if (cancelled) return;
@@ -470,9 +511,21 @@ export default function HomePage() {
       setVideoTranscript(res.transcript);
       if (res.transcript.status === "completed") {
         setIsTranscribingVideo(false);
+        const deferred = deferredCommandRef.current;
+        if (deferred) {
+          deferredCommandRef.current = null;
+          await runDeferredPlan(deferred.projectId, deferred.command);
+        }
+      } else if (res.transcript.status === "failed") {
+        setIsTranscribingVideo(false);
+        deferredCommandRef.current = null;
+        setInteractionState("failed");
+        setEditError(res.transcript.error || "Video transcription failed.");
       }
     } catch (err) {
       setIsTranscribingVideo(false);
+      deferredCommandRef.current = null;
+      setInteractionState("failed");
       setEditError(
         err instanceof Error ? err.message : "Failed to start video transcription.",
       );
@@ -823,6 +876,24 @@ export default function HomePage() {
     }
   }
 
+  async function handleCancelJob() {
+    if (!projectDetails?.project.id || !activeJob?.id) return;
+    try {
+      const res = await cancelRenderJob(projectDetails.project.id, activeJob.id);
+      if (res.project && res.activeRevision) {
+        const refreshed = await fetchProject(projectDetails.project.id);
+        setProjectDetails(refreshed);
+      }
+      setActiveJob(null);
+      setInteractionState("ready");
+      pendingCommandLabelRef.current = null;
+    } catch (err) {
+      setEditError(
+        err instanceof Error ? err.message : "Failed to cancel active job.",
+      );
+    }
+  }
+
   const playerMediaSrc = activeRevision
     ? getVideoMediaUrl(activeRevision.previewMediaUrl)
     : selectedVideo
@@ -834,6 +905,8 @@ export default function HomePage() {
       <TopBar
         projectDetails={projectDetails}
         isRendering={isRendering}
+        isPlanning={isPlanning}
+        isTranscribingVideo={isTranscribingVideo}
         activeJob={activeJob}
         exportJob={exportJob}
         health={health}
@@ -842,6 +915,7 @@ export default function HomePage() {
         onRefreshHealth={() => void refreshHealthAndVideos()}
         onUndo={() => void handleUndo()}
         onExport={() => void handleExport()}
+        onCancelJob={() => void handleCancelJob()}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -876,6 +950,8 @@ export default function HomePage() {
             isPlaying={isPlaying}
             isLoadingProject={isLoadingProject}
             isRendering={isRendering}
+            renderProgressPct={activeJob?.progressPct}
+            renderProgressStage={activeJob?.progressStage}
             isUploading={isUploading}
             errorMessage={editError}
             onTogglePlay={handleTogglePlay}

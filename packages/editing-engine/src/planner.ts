@@ -244,6 +244,7 @@ function extractAllTimeMs(clause: string): number[] {
 type ClauseOutcome =
   | { kind: "ignore" }
   | { kind: "op"; op: EditOperation; isCorrection?: boolean }
+  | { kind: "ops"; ops: EditOperation[]; isCorrection?: boolean }
   | { kind: "filler_intent" }
   | { kind: "compact_intent"; targetDurationSec?: number }
   | { kind: "topic_cut_intent"; query: string }
@@ -357,7 +358,7 @@ function parseSingleClause(
 
   // 5. Remove silence / pauses
   if (
-    /\b(silence|silent|pauses?|gaps?|dead\s*air|beech\s+ke\s+pause|khali\s+(jagah|hissa)|chuppi)\b/i.test(
+    /\b(silences?|silent|pauses?|gaps?|dead\s*air|beech\s+ke\s+pause|khali\s+(jagah|hissa)|chuppi)\b/i.test(
       clause,
     ) ||
     clause.includes("साइलेंस") ||
@@ -369,7 +370,7 @@ function parseSingleClause(
       op: {
         type: "remove_silence",
         silenceThresholdDb: -35,
-        minSilenceMs: 600,
+        minSilenceMs: 550,
         paddingMs: 120,
       },
     };
@@ -396,9 +397,24 @@ function parseSingleClause(
     };
   }
 
-  // 7. Normalize / clear audio / boost voice
+  // 7. Normalize / clear audio / boost voice / enhance audio
   if (
-    /\b(normalize|loudness|balance\s+(audio|volume)|voice\s+clear|voice\s+clearer|audio\s+clear|audio\s+clearer|clear\s+(?:my\s+)?voice|enhance\s+(?:my\s+)?voice|awaz\s+(clear|saaf|tez)|awaaz\s+(clear|saaf|tez)|meri\s+voice\s+clear|sound\s+clear)\b/i.test(
+    /\b(enhance|improve|polish|clean\s+up)\s+(?:the\s+|my\s+)?(?:audio|voice|sound)\b/i.test(
+      clause,
+    )
+  ) {
+    return {
+      kind: "ops",
+      ops: [
+        { type: "reduce_noise", strength: "light" },
+        { type: "normalize_audio", targetLufs: -16 },
+      ],
+      isCorrection,
+    };
+  }
+
+  if (
+    /\b(normalize|loudness|balance\s+(audio|volume)|voice\s+clear|voice\s+clearer|audio\s+clear|audio\s+clearer|clear\s+(?:the\s+|my\s+)?voice|enhance\s+(?:the\s+|my\s+)?voice|awaz\s+(clear|saaf|tez)|awaaz\s+(clear|saaf|tez)|meri\s+voice\s+clear|sound\s+clear)\b/i.test(
       clause,
     ) ||
     clause.includes("आवाज़") ||
@@ -633,7 +649,20 @@ function dedupeOperations(ops: EditOperation[]): EditOperation[] {
     }
     result.push(op);
   }
-  return result;
+
+  // Canonical order so source-timeline cuts execute before remove_silence in a single FFmpeg pass
+  const orderRank: Record<EditOperation["type"], number> = {
+    undo: 0,
+    trim_start: 1,
+    trim_end: 1,
+    cut_segment: 2,
+    remove_silence: 3,
+    zoom: 4,
+    set_aspect_ratio: 5,
+    reduce_noise: 6,
+    normalize_audio: 7,
+  };
+  return [...result].sort((a, b) => orderRank[a.type] - orderRank[b.type]);
 }
 
 export function planEditCommandDeterministically(
@@ -683,6 +712,9 @@ export function planEditCommandDeterministically(
         } else {
           operations.push(outcome.op);
         }
+        break;
+      case "ops":
+        operations.push(...outcome.ops);
         break;
       case "filler_intent":
         wantsFillers = true;

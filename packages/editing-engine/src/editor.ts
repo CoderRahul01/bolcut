@@ -31,6 +31,93 @@ export interface TimeRangeMs {
   endMs: number;
 }
 
+export type RenderPurpose = "preview" | "export";
+
+export type ProgressCallback = (progressPct: number, stage: string) => void;
+
+export interface EditExecutionOptions {
+  purpose?: RenderPurpose;
+  signal?: AbortSignal;
+  onProgress?: ProgressCallback;
+  timeoutMs?: number;
+}
+
+function buildPreviewScaleFilter(meta: VideoMetadata): string {
+  if (meta.height > 480 && meta.durationSec > 45) {
+    return "scale=-2:480,setsar=1";
+  }
+  return "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1";
+}
+
+function resolveEncodeSettings(
+  purpose: RenderPurpose,
+): { preset: "ultrafast" | "superfast" | "veryfast" | "fast"; crf: string } {
+  return purpose === "export"
+    ? { preset: "fast", crf: "20" }
+    : { preset: "ultrafast", crf: "24" };
+}
+
+function parseProgressMicroseconds(line: string): number | null {
+  const match = line.match(/^out_time_(?:us|ms)=(\d+)/);
+  if (!match) return null;
+  const val = Number(match[1]);
+  return Number.isFinite(val) && val >= 0 ? val : null;
+}
+
+async function runFfmpegWithProgress(
+  args: readonly string[],
+  expectedOutputMs: number,
+  options: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    stage: string;
+    onProgress?: ProgressCallback;
+    minPct?: number;
+    maxPct?: number;
+  },
+): Promise<void> {
+  const ffmpegCmd = getBinaryCommand("ffmpeg");
+  const minPct = options.minPct ?? 2;
+  const maxPct = options.maxPct ?? 98;
+  const targetUs = Math.max(100_000, expectedOutputMs * 1000);
+  let lastReportedPct = -1;
+  let lastReportedAt = 0;
+
+  const emit = (pct: number) => {
+    if (!options.onProgress) return;
+    const bounded = Math.max(minPct, Math.min(maxPct, Math.round(pct)));
+    const now = Date.now();
+    if (bounded > lastReportedPct && (bounded - lastReportedPct >= 2 || now - lastReportedAt >= 400)) {
+      lastReportedPct = bounded;
+      lastReportedAt = now;
+      options.onProgress(bounded, options.stage);
+    }
+  };
+
+  if (options.onProgress) {
+    options.onProgress(minPct, options.stage);
+  }
+
+  await spawnProcess(
+    ffmpegCmd,
+    ["-hide_banner", "-nostats", "-progress", "pipe:1", ...args],
+    {
+      timeoutMs: options.timeoutMs ?? 240_000,
+      signal: options.signal,
+      onStdoutLine: (line) => {
+        if (!options.onProgress) return;
+        const outUs = parseProgressMicroseconds(line);
+        if (outUs !== null) {
+          const ratio = Math.min(1, outUs / targetUs);
+          emit(minPct + ratio * (maxPct - minPct));
+        } else if (line === "progress=end") {
+          options.onProgress(maxPct, options.stage);
+        }
+      },
+    },
+  );
+}
+
 async function moveAtomically(src: string, dest: string): Promise<void> {
   try {
     await rename(src, dest);
@@ -47,8 +134,8 @@ async function moveAtomically(src: string, dest: string): Promise<void> {
 
 function buildEncodeArgs(
   hasAudio: boolean,
-  preset: "superfast" | "veryfast" | "fast" = "superfast",
-  crf = "22",
+  preset: "ultrafast" | "superfast" | "veryfast" | "fast" = "ultrafast",
+  crf = "24",
 ): string[] {
   const args = [
     "-c:v",
@@ -57,6 +144,8 @@ function buildEncodeArgs(
     preset,
     "-crf",
     crf,
+    "-threads",
+    "0",
     "-pix_fmt",
     "yuv420p",
   ];
@@ -101,10 +190,21 @@ function buildConcatArgs(
   outputPath: string,
   segments: readonly TimeRangeMs[],
   hasAudio: boolean,
-  options: { videoFilter?: string | null; audioFilter?: string | null } = {},
+  inputMeta: VideoMetadata,
+  options: {
+    videoFilter?: string | null;
+    audioFilter?: string | null;
+    purpose?: RenderPurpose;
+  } = {},
 ): string[] {
-  const vfTail = options.videoFilter || "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1";
+  const purpose = options.purpose ?? "preview";
+  const baseScale =
+    purpose === "preview"
+      ? buildPreviewScaleFilter(inputMeta)
+      : "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1";
+  const vfTail = options.videoFilter || baseScale;
   const afTail = options.audioFilter || null;
+  const { preset, crf } = resolveEncodeSettings(purpose);
 
   if (segments.length === 1) {
     const seg = segments[0]!;
@@ -122,7 +222,7 @@ function buildConcatArgs(
     if (hasAudio && afTail) {
       args.push("-af", afTail);
     }
-    args.push(...buildEncodeArgs(hasAudio), outputPath);
+    args.push(...buildEncodeArgs(hasAudio, preset, crf), outputPath);
     return args;
   }
 
@@ -133,7 +233,7 @@ function buildConcatArgs(
     const startSec = msToSecondsString(seg.startMs);
     const endSec = msToSecondsString(seg.endMs);
     filterParts.push(
-      `[0:v]trim=start=${startSec}:end=${endSec},setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[v${idx}]`,
+      `[0:v]trim=start=${startSec}:end=${endSec},setpts=PTS-STARTPTS,${baseScale}[v${idx}]`,
     );
     if (hasAudio) {
       filterParts.push(
@@ -175,7 +275,7 @@ function buildConcatArgs(
   if (hasAudio) {
     args.push("-map", audioMap);
   }
-  args.push(...buildEncodeArgs(hasAudio), outputPath);
+  args.push(...buildEncodeArgs(hasAudio, preset, crf), outputPath);
   return args;
 }
 
@@ -184,6 +284,7 @@ export async function detectSilenceIntervalsMs(
   durationMs: number,
   thresholdDb = -35,
   minSilenceMs = 600,
+  signal?: AbortSignal,
 ): Promise<TimeRangeMs[]> {
   const ffmpegCmd = getBinaryCommand("ffmpeg");
   const minSec = msToSecondsString(minSilenceMs);
@@ -194,13 +295,14 @@ export async function detectSilenceIntervalsMs(
       "-nostats",
       "-i",
       inputPath,
+      "-vn",
       "-af",
       `silencedetect=noise=${thresholdDb}dB:d=${minSec}`,
       "-f",
       "null",
       "-",
     ],
-    { timeoutMs: 60_000 },
+    { timeoutMs: 60_000, signal },
   );
 
   const intervals: TimeRangeMs[] = [];
@@ -277,6 +379,49 @@ function invertSilencesToKeepRanges(
   return merged;
 }
 
+function mergeCloseKeepRanges(ranges: readonly TimeRangeMs[]): TimeRangeMs[] {
+  const sorted = [...ranges]
+    .filter((r) => r.endMs - r.startMs >= 80)
+    .sort((a, b) => a.startMs - b.startMs);
+  const merged: TimeRangeMs[] = [];
+  for (const seg of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && seg.startMs - last.endMs < 150) {
+      last.endMs = Math.max(last.endMs, seg.endMs);
+    } else {
+      merged.push({ ...seg });
+    }
+  }
+  return merged;
+}
+
+async function detectSilenceIntervalsWithFallback(
+  inputPath: string,
+  durationMs: number,
+  thresholdDb = -35,
+  minSilenceMs = 600,
+  signal?: AbortSignal,
+): Promise<TimeRangeMs[]> {
+  const candidates =
+    thresholdDb <= -35
+      ? [thresholdDb, -28, -25]
+      : [thresholdDb];
+
+  for (const candidateDb of candidates) {
+    const intervals = await detectSilenceIntervalsMs(
+      inputPath,
+      durationMs,
+      candidateDb,
+      minSilenceMs,
+      signal,
+    );
+    if (intervals.length > 0) {
+      return intervals;
+    }
+  }
+  return [];
+}
+
 export async function estimateSilenceSavingsSec(
   inputPath: string,
   durationSec: number,
@@ -285,12 +430,13 @@ export async function estimateSilenceSavingsSec(
   paddingMs = 120,
 ): Promise<number> {
   const durationMs = durationSecToMs(durationSec);
-  const silences = await detectSilenceIntervalsMs(
+  const silences = await detectSilenceIntervalsWithFallback(
     inputPath,
     durationMs,
     thresholdDb,
     minSilenceMs,
   );
+  if (silences.length === 0) return 0;
   const keep = invertSilencesToKeepRanges(durationMs, silences, paddingMs);
   const keptMs = keep.reduce((sum, s) => sum + (s.endMs - s.startMs), 0);
   return Math.max(0, Math.round(((durationMs - keptMs) / 1000) * 100) / 100);
@@ -350,8 +496,10 @@ async function executeSingleBatchPass(
   outputPath: string,
   ops: readonly ExecutableEditOperation[],
   inputMeta: VideoMetadata,
+  options: EditExecutionOptions = {},
 ): Promise<TimeRangeMs[]> {
-  const ffmpegCmd = getBinaryCommand("ffmpeg");
+  const purpose = options.purpose ?? "preview";
+  const timeoutMs = options.timeoutMs ?? (purpose === "export" ? 360_000 : 240_000);
   const durationMs = durationSecToMs(inputMeta.durationSec);
 
   const hasVideoGeometryOp = ops.some(
@@ -378,12 +526,17 @@ async function executeSingleBatchPass(
       "-c:a",
       "aac",
       "-b:a",
-      "128k",
+      purpose === "export" ? "192k" : "128k",
       "-movflags",
       "+faststart",
       outputPath,
     ];
-    await spawnProcess(ffmpegCmd, args, { timeoutMs: 180_000 });
+    await runFfmpegWithProgress(args, durationMs, {
+      timeoutMs,
+      signal: options.signal,
+      stage: "Enhancing audio",
+      onProgress: options.onProgress,
+    });
     return [{ startMs: 0, endMs: durationMs }];
   }
 
@@ -431,12 +584,21 @@ async function executeSingleBatchPass(
     keepRanges = subtractCutsFromKeepRanges(keepRanges, cuts);
   }
 
+  const hasOtherSubstantiveEdits =
+    cuts.length > 0 ||
+    windowStartMs > 0 ||
+    windowEndMs < durationMs ||
+    Boolean(aspectOp) ||
+    Boolean(combinedAf);
+
   if (silenceOp) {
-    const silences = await detectSilenceIntervalsMs(
+    options.onProgress?.(4, "Analyzing silent pauses");
+    const silences = await detectSilenceIntervalsWithFallback(
       inputPath,
       durationMs,
       silenceOp.silenceThresholdDb,
       silenceOp.minSilenceMs,
+      options.signal,
     );
     const nonSilent = invertSilencesToKeepRanges(
       durationMs,
@@ -453,22 +615,30 @@ async function executeSingleBatchPass(
         if (e - s >= 80) intersected.push({ startMs: s, endMs: e });
       }
     }
-    keepRanges = intersected;
-    const keptAfter = keepRanges.reduce((s, r) => s + (r.endMs - r.startMs), 0);
-    if (keepRanges.length === 0) {
+    const candidateRanges = mergeCloseKeepRanges(intersected);
+    const keptAfter = candidateRanges.reduce((s, r) => s + (r.endMs - r.startMs), 0);
+
+    if (candidateRanges.length === 0) {
       throw new EditValidationError(
         "Entire audio track was classified as silent; adjust threshold or use another edit.",
         "RESULT_TOO_SHORT",
       );
     }
+
     if (keptBefore - keptAfter < 150) {
-      throw new EditValidationError(
-        `No excessive silent intervals longer than ${silenceOp.minSilenceMs}ms were detected.`,
-        "NO_SILENCE_DETECTED",
-      );
+      if (!hasOtherSubstantiveEdits) {
+        throw new EditValidationError(
+          `No excessive silent intervals longer than ${silenceOp.minSilenceMs}ms were detected.`,
+          "NO_SILENCE_DETECTED",
+        );
+      }
+      // In compound edits (e.g., filler cuts + noise reduction + remove silence), keep other edits cleanly
+    } else {
+      keepRanges = candidateRanges;
     }
   }
 
+  keepRanges = mergeCloseKeepRanges(keepRanges);
   const totalKeptMs = keepRanges.reduce((s, r) => s + (r.endMs - r.startMs), 0);
   if (keepRanges.length === 0 || totalKeptMs < 200) {
     throw new EditValidationError(
@@ -478,12 +648,20 @@ async function executeSingleBatchPass(
   }
 
   const videoFilter = aspectOp ? buildAspectFilter(aspectOp) : null;
-  const args = buildConcatArgs(inputPath, outputPath, keepRanges, inputMeta.hasAudio, {
+  const args = buildConcatArgs(inputPath, outputPath, keepRanges, inputMeta.hasAudio, inputMeta, {
     videoFilter,
     audioFilter: combinedAf,
+    purpose,
   });
 
-  await spawnProcess(ffmpegCmd, args, { timeoutMs: 240_000 });
+  await runFfmpegWithProgress(args, totalKeptMs, {
+    timeoutMs,
+    signal: options.signal,
+    stage: purpose === "export" ? "Encoding final MP4" : "Rendering preview",
+    onProgress: options.onProgress,
+    minPct: silenceOp ? 8 : 2,
+    maxPct: 98,
+  });
   return keepRanges;
 }
 
@@ -492,12 +670,15 @@ async function executeSingleOperation(
   outputPath: string,
   op: ExecutableEditOperation,
   currentMeta: VideoMetadata,
+  options: EditExecutionOptions = {},
 ): Promise<TimeRangeMs[]> {
   if (op.type !== "zoom") {
-    return executeSingleBatchPass(inputPath, outputPath, [op], currentMeta);
+    return executeSingleBatchPass(inputPath, outputPath, [op], currentMeta, options);
   }
 
-  const ffmpegCmd = getBinaryCommand("ffmpeg");
+  const purpose = options.purpose ?? "preview";
+  const timeoutMs = options.timeoutMs ?? (purpose === "export" ? 360_000 : 240_000);
+  const { preset, crf } = resolveEncodeSettings(purpose);
   const durationMs = durationSecToMs(currentMeta.durationSec);
   const evenW = Math.max(2, Math.floor(currentMeta.width / 2) * 2);
   const evenH = Math.max(2, Math.floor(currentMeta.height / 2) * 2);
@@ -523,10 +704,15 @@ async function executeSingleOperation(
       inputPath,
       "-vf",
       cropFilter,
-      ...buildEncodeArgs(currentMeta.hasAudio),
+      ...buildEncodeArgs(currentMeta.hasAudio, preset, crf),
       outputPath,
     ];
-    await spawnProcess(ffmpegCmd, args, { timeoutMs: 180_000 });
+    await runFfmpegWithProgress(args, op.endMs - op.startMs, {
+      timeoutMs,
+      signal: options.signal,
+      stage: "Applying zoom",
+      onProgress: options.onProgress,
+    });
     return [{ startMs: op.startMs, endMs: op.endMs }];
   }
 
@@ -574,8 +760,13 @@ async function executeSingleOperation(
   if (currentMeta.hasAudio) {
     args.push("-map", "[aout]");
   }
-  args.push(...buildEncodeArgs(currentMeta.hasAudio), outputPath);
-  await spawnProcess(ffmpegCmd, args, { timeoutMs: 180_000 });
+  args.push(...buildEncodeArgs(currentMeta.hasAudio, preset, crf), outputPath);
+  await runFfmpegWithProgress(args, durationMs, {
+    timeoutMs,
+    signal: options.signal,
+    stage: "Applying zoom",
+    onProgress: options.onProgress,
+  });
   return [{ startMs: 0, endMs: durationMs }];
 }
 
@@ -591,6 +782,10 @@ export async function applyEditOperations(params: {
   inputMetadata: VideoMetadata;
   inputTimelineMap?: readonly TimelineSegment[];
   operations: readonly ExecutableEditOperation[];
+  purpose?: RenderPurpose;
+  signal?: AbortSignal;
+  onProgress?: ProgressCallback;
+  timeoutMs?: number;
 }): Promise<ApplyEditsResult> {
   // Validate single non-cut ops sequentially; multi-cut batches are validated against base duration
   const hasMultipleCuts =
@@ -599,6 +794,7 @@ export async function applyEditOperations(params: {
     ? params.operations
     : validateOperationsSequence(params.operations, params.inputMetadata);
 
+  const purpose = params.purpose ?? "preview";
   const intermediatePaths: string[] = [];
   let currentInput = params.inputPath;
   let currentMeta = params.inputMetadata;
@@ -617,6 +813,12 @@ export async function applyEditOperations(params: {
         tempFinal,
         executableOps,
         currentMeta,
+        {
+          purpose,
+          signal: params.signal,
+          onProgress: params.onProgress,
+          timeoutMs: params.timeoutMs,
+        },
       );
       currentMap = composeTimelineMap(currentMap, keptRanges);
     } else {
@@ -633,11 +835,26 @@ export async function applyEditOperations(params: {
           intermediatePaths.push(stepOutput);
         }
 
+        const sliceStart = Math.round((i / executableOps.length) * 95);
+        const sliceEnd = Math.round(((i + 1) / executableOps.length) * 95);
+
         const keptRanges = await executeSingleOperation(
           currentInput,
           stepOutput,
           op,
           currentMeta,
+          {
+            purpose: isLast ? purpose : "preview",
+            signal: params.signal,
+            timeoutMs: params.timeoutMs,
+            onProgress: params.onProgress
+              ? (pct, stage) => {
+                  const scaled =
+                    sliceStart + Math.round((pct / 100) * (sliceEnd - sliceStart));
+                  params.onProgress?.(scaled, stage);
+                }
+              : undefined,
+          },
         );
         currentMap = composeTimelineMap(currentMap, keptRanges);
         currentMeta = await probeVideo(stepOutput);
@@ -645,8 +862,10 @@ export async function applyEditOperations(params: {
       }
     }
 
+    params.onProgress?.(99, "Finalizing preview");
     await moveAtomically(tempFinal, params.outputPath);
     const verifiedMeta = await probeVideo(params.outputPath);
+    params.onProgress?.(100, "Complete");
 
     return {
       outputPath: params.outputPath,
@@ -661,18 +880,75 @@ export async function applyEditOperations(params: {
 }
 
 /**
- * Renders a faststart H.264/AAC MP4 export from the active revision file.
+ * Renders a full-quality faststart H.264/AAC MP4 export directly from original media
+ * and committed revision operations (or from active revision media if no replay chain provided).
  */
 export async function exportProjectMp4(params: {
   inputPath: string;
   outputPath: string;
   tmpDir: string;
   metadata: VideoMetadata;
+  originalInputPath?: string;
+  originalMetadata?: VideoMetadata;
+  revisionsOperations?: ReadonlyArray<readonly ExecutableEditOperation[]>;
+  signal?: AbortSignal;
+  onProgress?: ProgressCallback;
 }): Promise<VideoMetadata> {
-  const ffmpegCmd = getBinaryCommand("ffmpeg");
+  const revisions = (params.revisionsOperations ?? []).filter((ops) => ops.length > 0);
+  if (params.originalInputPath && params.originalMetadata && revisions.length > 0) {
+    const tempOutputs: string[] = [];
+    let currentInput = params.originalInputPath;
+    let currentMeta = params.originalMetadata;
+    const tempExport = path.join(params.tmpDir, `export-${randomUUID()}.mp4`);
+    tempOutputs.push(tempExport);
+
+    try {
+      for (let i = 0; i < revisions.length; i++) {
+        const ops = revisions[i]!;
+        const isLast = i === revisions.length - 1;
+        const stepOut = isLast
+          ? tempExport
+          : path.join(params.tmpDir, `export-step-${randomUUID()}.mp4`);
+        if (!isLast) tempOutputs.push(stepOut);
+
+        const sliceStart = Math.round((i / revisions.length) * 95);
+        const sliceEnd = Math.round(((i + 1) / revisions.length) * 95);
+
+        const res = await applyEditOperations({
+          inputPath: currentInput,
+          outputPath: stepOut,
+          tmpDir: params.tmpDir,
+          inputMetadata: currentMeta,
+          operations: ops,
+          purpose: "export",
+          signal: params.signal,
+          timeoutMs: 360_000,
+          onProgress: params.onProgress
+            ? (pct, stage) => {
+                const scaled =
+                  sliceStart + Math.round((pct / 100) * (sliceEnd - sliceStart));
+                params.onProgress?.(scaled, stage);
+              }
+            : undefined,
+        });
+        currentInput = stepOut;
+        currentMeta = res.metadata;
+      }
+
+      params.onProgress?.(99, "Finalizing MP4 export");
+      await moveAtomically(tempExport, params.outputPath);
+      const verified = await probeVideo(params.outputPath);
+      params.onProgress?.(100, "Export complete");
+      return verified;
+    } finally {
+      await Promise.all(tempOutputs.map((p) => unlink(p).catch(() => undefined)));
+    }
+  }
+
   const tempExport = path.join(params.tmpDir, `export-${randomUUID()}.mp4`);
   const evenW = Math.max(2, Math.floor(params.metadata.width / 2) * 2);
   const evenH = Math.max(2, Math.floor(params.metadata.height / 2) * 2);
+  const durationMs = durationSecToMs(params.metadata.durationSec);
 
   try {
     const args = [
@@ -684,9 +960,17 @@ export async function exportProjectMp4(params: {
       ...buildEncodeArgs(params.metadata.hasAudio, "fast", "20"),
       tempExport,
     ];
-    await spawnProcess(ffmpegCmd, args, { timeoutMs: 240_000 });
+    await runFfmpegWithProgress(args, durationMs, {
+      timeoutMs: 360_000,
+      signal: params.signal,
+      stage: "Encoding final MP4",
+      onProgress: params.onProgress,
+    });
+    params.onProgress?.(99, "Finalizing MP4 export");
     await moveAtomically(tempExport, params.outputPath);
-    return await probeVideo(params.outputPath);
+    const verified = await probeVideo(params.outputPath);
+    params.onProgress?.(100, "Export complete");
+    return verified;
   } finally {
     await unlink(tempExport).catch(() => undefined);
   }

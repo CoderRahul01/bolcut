@@ -5,6 +5,9 @@ export {
   estimateSilenceSavingsSec,
   exportProjectMp4,
   type ApplyEditsResult,
+  type EditExecutionOptions,
+  type ProgressCallback,
+  type RenderPurpose,
   type TimeRangeMs,
 } from "./editor.js";
 export {

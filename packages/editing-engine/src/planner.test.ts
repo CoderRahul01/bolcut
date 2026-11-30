@@ -268,4 +268,20 @@ test("extracts actionable operations from long conversational intro prompts and 
   assert.equal(mixed.status, "proposal");
   assert.equal(mixed.operations.length, 1);
   assert.ok((mixed.unsupportedNotes?.length ?? 0) === 1);
+
+  // Plural "silences" + "enhance the audio" maps cleanly with zero spurious clarification
+  const silencesPlan = planEditCommandDeterministically(
+    "Can you remove silences and filler words, make this video shorter and compact, and enhance the audio?",
+    {
+      metadata: longMeta,
+      transcript: fakeTranscript,
+      estimatedSilenceSavingsSec: 18,
+    },
+  );
+  assert.equal(silencesPlan.status, "proposal");
+  assert.equal(silencesPlan.clarification, undefined);
+  assert.ok(silencesPlan.operations.some((o) => o.type === "remove_silence"));
+  assert.ok(silencesPlan.operations.some((o) => o.type === "reduce_noise"));
+  assert.ok(silencesPlan.operations.some((o) => o.type === "normalize_audio"));
+  assert.ok(silencesPlan.operations.some((o) => o.type === "cut_segment"));
 });

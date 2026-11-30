@@ -226,6 +226,45 @@ test("FFmpeg engine executes trim, middle cut, audio ops, zoom, aspect ratio, si
       (err: unknown) => err instanceof EditValidationError && err.code === "NO_AUDIO_TRACK",
     );
 
+    // 8. Real FFmpeg -progress reporting + original-source full-resolution export replay
+    const progressEvents: number[] = [];
+    const replayExportOut = path.join(dir, "export-replay.mp4");
+    const replayMeta = await exportProjectMp4({
+      inputPath: cutOut,
+      outputPath: replayExportOut,
+      tmpDir: tmpWork,
+      metadata: cutRes.metadata,
+      originalInputPath: srcAv,
+      originalMetadata: srcMeta,
+      revisionsOperations: [
+        [{ type: "cut_segment", startMs: 1000, endMs: 3000 }],
+        [{ type: "normalize_audio", targetLufs: -16 }],
+      ],
+      onProgress: (pct) => {
+        progressEvents.push(pct);
+      },
+    });
+    assert.ok(replayMeta.durationSec >= 3.7 && replayMeta.durationSec <= 4.3);
+    assert.equal(replayMeta.width, srcMeta.width);
+    assert.equal(replayMeta.height, srcMeta.height);
+    assert.ok(progressEvents.length >= 2);
+    assert.equal(progressEvents[progressEvents.length - 1], 100);
+
+    // 9. AbortSignal cancels FFmpeg safely without corrupting original
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      () =>
+        applyEditOperations({
+          inputPath: srcAv,
+          outputPath: path.join(dir, "aborted.mp4"),
+          tmpDir: tmpWork,
+          inputMetadata: srcMeta,
+          operations: [{ type: "trim_start", durationMs: 500 }],
+          signal: ac.signal,
+        }),
+    );
+
     // Original file hash must remain identical
     assert.equal(await sha256(srcAv), originalHash);
   } finally {

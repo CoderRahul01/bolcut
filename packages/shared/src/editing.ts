@@ -140,7 +140,13 @@ export type Project = z.infer<typeof ProjectSchema>;
 export const RenderJobKindSchema = z.enum(["edit", "export"]);
 export type RenderJobKind = z.infer<typeof RenderJobKindSchema>;
 
-export const RenderJobStatusSchema = z.enum(["queued", "running", "succeeded", "failed"]);
+export const RenderJobStatusSchema = z.enum([
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+]);
 export type RenderJobStatus = z.infer<typeof RenderJobStatusSchema>;
 
 export const RenderJobSchema = z.object({
@@ -152,6 +158,8 @@ export const RenderJobSchema = z.object({
   exportMediaUrl: z.string().nullable(),
   downloadFilename: z.string().nullable(),
   error: z.string().nullable(),
+  progressPct: z.number().int().min(0).max(100).default(0),
+  progressStage: z.string().nullable().default(null),
   operations: z.array(EditOperationSchema),
   commandText: z.string().nullable(),
   createdAt: z.string(),

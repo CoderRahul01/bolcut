@@ -41,6 +41,7 @@
 - [x] **4.4** Optimize FFmpeg pipeline (`-c:v copy` for audio-only edits, single-pass combined filters & batch multi-cut `concat`) and benchmark 3-minute 720p talking-head video
 - [x] **4.5** Rename `compose.yaml` to `docker-compose.yml`, verify `--env-file /dev/null` zero-secret Docker startup, and audit repository hygiene (`.gitignore`, `.dockerignore`, no secrets or third-party screenshots)
 - [x] **4.6** Run full `pnpm build`, `pnpm typecheck`, `pnpm test`, Python speech tests, and 9-case spoken-video acceptance suite
+- [x] **4.7** Fix transcript-to-plan React cancellation race, decouple `Planning`/`Transcribing`/`Rendering` UI states, add real `-progress pipe:1` progress + job cancellation, optimize single-pass 480p `ultrafast` preview + `-vn` silence analysis, and implement full-res original-source MP4 export replay (verified on 239.6s 720p video)
 
 ### Manual Browser & Microphone Acceptance Checklist (Run Before Submission)
 

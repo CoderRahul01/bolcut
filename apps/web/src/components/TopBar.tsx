@@ -9,6 +9,7 @@ import {
   RefreshCw,
   RotateCcw,
   Scissors,
+  X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { getApiBaseUrl, getVideoMediaUrl } from "@/lib/api";
@@ -16,6 +17,8 @@ import { getApiBaseUrl, getVideoMediaUrl } from "@/lib/api";
 interface TopBarProps {
   projectDetails: ProjectDetailsResponse | null;
   isRendering: boolean;
+  isPlanning?: boolean;
+  isTranscribingVideo?: boolean;
   activeJob: RenderJob | null;
   exportJob: RenderJob | null;
   health: HealthResponse | null;
@@ -24,11 +27,14 @@ interface TopBarProps {
   onRefreshHealth: () => void;
   onUndo: () => void;
   onExport: () => void;
+  onCancelJob?: () => void;
 }
 
 export function TopBar({
   projectDetails,
   isRendering,
+  isPlanning = false,
+  isTranscribingVideo = false,
   activeJob,
   exportJob,
   health,
@@ -37,6 +43,7 @@ export function TopBar({
   onRefreshHealth,
   onUndo,
   onExport,
+  onCancelJob,
 }: TopBarProps) {
   const [diagOpen, setDiagOpen] = useState(false);
   const diagRef = useRef<HTMLDivElement | null>(null);
@@ -53,8 +60,10 @@ export function TopBar({
   }, [diagOpen]);
 
   const activeRevision = projectDetails?.activeRevision ?? null;
-  const canUndo = Boolean(activeRevision && activeRevision.revisionNumber > 0 && !isRendering);
-  const canExport = Boolean(projectDetails && !isRendering);
+  const canUndo = Boolean(
+    activeRevision && activeRevision.revisionNumber > 0 && !isRendering && !isPlanning,
+  );
+  const canExport = Boolean(projectDetails && !isRendering && !isPlanning);
   const allInfraHealthy = Boolean(
     health &&
       !healthError &&
@@ -96,7 +105,34 @@ export function TopBar({
             {isRendering ? (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-[#EEE9FA] px-2.5 py-0.5 text-xs font-medium text-[#7058C7]">
                 <Loader2 className="h-3 w-3 animate-spin" />
-                {activeJob?.kind === "export" ? "Exporting MP4…" : "Rendering…"}
+                <span>
+                  {activeJob?.kind === "export"
+                    ? "Exporting MP4"
+                    : activeJob?.progressStage || "Rendering"}
+                  {typeof activeJob?.progressPct === "number" && activeJob.progressPct > 0
+                    ? ` · ${activeJob.progressPct}%`
+                    : "…"}
+                </span>
+                {activeJob && onCancelJob && (
+                  <button
+                    type="button"
+                    onClick={onCancelJob}
+                    title="Cancel active FFmpeg job"
+                    className="ml-0.5 rounded-full p-0.5 text-[#7058C7] transition hover:bg-[#DDD5F5]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </span>
+            ) : isPlanning ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Planning edits…
+              </span>
+            ) : isTranscribingVideo ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Transcribing audio…
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-[#DCEADF] px-2.5 py-0.5 text-xs font-medium text-[#214E34]">

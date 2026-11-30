@@ -9,12 +9,19 @@ export interface ProcessResult {
 export class ProcessExecutionError extends Error {
   public readonly exitCode: number | null;
   public readonly stderr: string;
+  public readonly cancelled: boolean;
 
-  constructor(message: string, exitCode: number | null, stderr: string) {
+  constructor(
+    message: string,
+    exitCode: number | null,
+    stderr: string,
+    cancelled = false,
+  ) {
     super(message);
     this.name = "ProcessExecutionError";
     this.exitCode = exitCode;
     this.stderr = stderr;
+    this.cancelled = cancelled;
   }
 }
 
@@ -24,9 +31,19 @@ export class ProcessExecutionError extends Error {
 export function spawnProcess(
   command: string,
   args: readonly string[],
-  options: { timeoutMs?: number } = {},
+  options: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    onStdoutLine?: (line: string) => void;
+  } = {},
 ): Promise<ProcessResult> {
   const timeoutMs = options.timeoutMs ?? 120_000;
+
+  if (options.signal?.aborted) {
+    return Promise.reject(
+      new ProcessExecutionError(`Process '${command}' was cancelled.`, null, "", true),
+    );
+  }
 
   return new Promise((resolve, reject) => {
     const child = spawn(command, [...args], {
@@ -35,12 +52,36 @@ export function spawnProcess(
     });
 
     let stdout = "";
+    let stdoutBuffer = "";
     let stderr = "";
     let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child.kill("SIGKILL");
+      reject(
+        new ProcessExecutionError(
+          `Process '${command}' was cancelled.`,
+          null,
+          stderr,
+          true,
+        ),
+      );
+    };
+
+    options.signal?.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      cleanup();
       child.kill("SIGKILL");
       reject(
         new ProcessExecutionError(
@@ -56,6 +97,16 @@ export function spawnProcess(
 
     child.stdout.on("data", (chunk: string) => {
       if (stdout.length < 2_000_000) stdout += chunk;
+      if (options.onStdoutLine) {
+        stdoutBuffer += chunk;
+        const lines = stdoutBuffer.split(/\r?\n/);
+        stdoutBuffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line.length > 0) {
+            options.onStdoutLine(line);
+          }
+        }
+      }
     });
 
     child.stderr.on("data", (chunk: string) => {
@@ -65,7 +116,7 @@ export function spawnProcess(
     child.on("error", (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       reject(
         new ProcessExecutionError(
           `Failed to start '${command}': ${err.message}`,
@@ -78,7 +129,10 @@ export function spawnProcess(
     child.on("close", (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
+      if (options.onStdoutLine && stdoutBuffer.length > 0) {
+        options.onStdoutLine(stdoutBuffer);
+      }
       if (code === 0) {
         resolve({ stdout, stderr, exitCode: 0 });
       } else {

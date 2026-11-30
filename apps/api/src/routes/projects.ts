@@ -62,6 +62,26 @@ export function registerProjectRoutes(
   },
 ): void {
   const activeProjectLocks = new Set<string>();
+  const activeJobControllers = new Map<string, AbortController>();
+
+  function recoverIfOrphanedRenderingJob(projectId: string): void {
+    const details = deps.projectRepo.getProjectDetails(projectId);
+    if (!details) return;
+    const job = details.latestJob;
+    if (
+      details.project.status === "rendering" &&
+      job &&
+      (job.status === "queued" || job.status === "running") &&
+      !activeProjectLocks.has(projectId) &&
+      !activeJobControllers.has(job.id)
+    ) {
+      deps.projectRepo.failJobPreservingRevision({
+        jobId: job.id,
+        projectId,
+        error: "Render process was no longer active; previous revision preserved.",
+      });
+    }
+  }
 
   function trackBackgroundTask(task: Promise<void>): void {
     deps.pendingTasks.add(task);
@@ -162,6 +182,7 @@ export function registerProjectRoutes(
       });
     }
 
+    recoverIfOrphanedRenderingJob(params.data.id);
     const details = deps.projectRepo.getProjectDetails(params.data.id);
     if (!details) {
       return reply.code(404).send({
@@ -194,7 +215,7 @@ export function registerProjectRoutes(
     let estimatedSilenceSavingsSec: number | undefined;
     if (
       activeMeta.hasAudio &&
-      /\b(shorter|compact|condense|pause|pauses|silence|silent)\b/i.test(commandText)
+      /\b(shorter|compact|condense|pauses?|silences?|silent)\b/i.test(commandText)
     ) {
       const inputPath = getRevisionInputPath(
         projectId,
@@ -378,6 +399,8 @@ export function registerProjectRoutes(
       operations: executableOps,
       commandText,
     });
+    const abortController = new AbortController();
+    activeJobControllers.set(job.id, abortController);
 
     const inputPath = path.join(
       activeRevRecord.isOriginal
@@ -392,7 +415,7 @@ export function registerProjectRoutes(
 
     const renderPromise = (async () => {
       try {
-        deps.projectRepo.markJobRunning(job.id);
+        deps.projectRepo.markJobRunning(job.id, "Preparing FFmpeg render");
         const result = await applyEditOperations({
           inputPath,
           outputPath,
@@ -400,6 +423,11 @@ export function registerProjectRoutes(
           inputMetadata: activeRevRecord.revision.metadata,
           inputTimelineMap: activeRevRecord.revision.timelineMap,
           operations: executableOps,
+          purpose: "preview",
+          signal: abortController.signal,
+          onProgress: (pct, stage) => {
+            deps.projectRepo.updateJobProgress(job.id, pct, stage);
+          },
         });
 
         deps.projectRepo.commitEditRevision({
@@ -415,6 +443,14 @@ export function registerProjectRoutes(
           summary: planExplanation || executableOps.map(describeOperation).join(" → "),
         });
       } catch (err) {
+        if (abortController.signal.aborted) {
+          deps.projectRepo.cancelJobPreservingRevision({
+            jobId: job.id,
+            projectId,
+            reason: "Render cancelled by user.",
+          });
+          return;
+        }
         const message =
           err instanceof Error ? err.message : "FFmpeg failed while rendering preview.";
         request.log.error(err, "Project edit render failed");
@@ -424,6 +460,7 @@ export function registerProjectRoutes(
           error: message,
         });
       } finally {
+        activeJobControllers.delete(job.id);
         activeProjectLocks.delete(projectId);
       }
     })();
@@ -494,12 +531,22 @@ export function registerProjectRoutes(
       operations: [],
       commandText: "Export MP4",
     });
+    const abortController = new AbortController();
+    activeJobControllers.set(job.id, abortController);
 
     const inputPath = path.join(
       activeRevRecord.isOriginal
         ? deps.config.storage.originalsDir
         : deps.config.storage.previewsDir,
       activeRevRecord.storageRelPath,
+    );
+    const originalRevRecord = deps.projectRepo.getRevisionRecord(projectId, 0);
+    const originalInputPath = originalRevRecord
+      ? path.join(deps.config.storage.originalsDir, originalRevRecord.storageRelPath)
+      : undefined;
+    const revisionsOperations = deps.projectRepo.getRevisionReplayChain(
+      projectId,
+      activeRevRecord.revision.revisionNumber,
     );
     const exportRelPath = `${projectId}_export_${job.id}.mp4`;
     const exportOutputPath = path.join(deps.config.storage.exportsDir, exportRelPath);
@@ -511,12 +558,19 @@ export function registerProjectRoutes(
 
     const exportPromise = (async () => {
       try {
-        deps.projectRepo.markJobRunning(job.id);
+        deps.projectRepo.markJobRunning(job.id, "Preparing full-quality MP4 export");
         await exportProjectMp4({
           inputPath,
           outputPath: exportOutputPath,
           tmpDir: deps.config.storage.tmpDir,
           metadata: activeRevRecord.revision.metadata,
+          originalInputPath,
+          originalMetadata: originalRevRecord?.revision.metadata,
+          revisionsOperations,
+          signal: abortController.signal,
+          onProgress: (pct, stage) => {
+            deps.projectRepo.updateJobProgress(job.id, pct, stage);
+          },
         });
         deps.projectRepo.completeExportJob({
           jobId: job.id,
@@ -526,6 +580,14 @@ export function registerProjectRoutes(
           downloadFilename,
         });
       } catch (err) {
+        if (abortController.signal.aborted) {
+          deps.projectRepo.cancelJobPreservingRevision({
+            jobId: job.id,
+            projectId,
+            reason: "Export cancelled by user.",
+          });
+          return;
+        }
         const message =
           err instanceof Error ? err.message : "FFmpeg failed while exporting MP4.";
         request.log.error(err, "Project MP4 export failed");
@@ -535,6 +597,7 @@ export function registerProjectRoutes(
           error: message,
         });
       } finally {
+        activeJobControllers.delete(job.id);
         activeProjectLocks.delete(projectId);
       }
     })();
@@ -557,6 +620,7 @@ export function registerProjectRoutes(
       });
     }
 
+    recoverIfOrphanedRenderingJob(params.data.id);
     const jobRecord = deps.projectRepo.getJob(params.data.id, params.data.jobId);
     if (!jobRecord) {
       return reply.code(404).send({
@@ -571,6 +635,45 @@ export function registerProjectRoutes(
       activeRevision: details?.activeRevision ?? null,
     };
   });
+
+  // Cancel an active render or export job safely while preserving last valid revision
+  app.post(
+    "/api/projects/:id/jobs/:jobId/cancel",
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const params = JobParamsSchema.safeParse(request.params);
+      if (!params.success) {
+        return reply.code(400).send({
+          error: { code: "INVALID_PARAMS", message: "Invalid projectId or jobId UUID." },
+        });
+      }
+
+      const jobRecord = deps.projectRepo.getJob(params.data.id, params.data.jobId);
+      if (!jobRecord) {
+        return reply.code(404).send({
+          error: { code: "JOB_NOT_FOUND", message: "Render job not found." },
+        });
+      }
+
+      const controller = activeJobControllers.get(params.data.jobId);
+      if (controller) {
+        controller.abort();
+      }
+
+      const updatedJob = deps.projectRepo.cancelJobPreservingRevision({
+        jobId: params.data.jobId,
+        projectId: params.data.id,
+        reason: "Render cancelled by user.",
+      });
+      activeProjectLocks.delete(params.data.id);
+
+      const details = deps.projectRepo.getProjectDetails(params.data.id);
+      return {
+        job: updatedJob?.job ?? jobRecord.job,
+        project: details?.project ?? null,
+        activeRevision: details?.activeRevision ?? null,
+      };
+    },
+  );
 
   // Stream a project revision preview (or original if rev=0) with HTTP Range support
   app.get(

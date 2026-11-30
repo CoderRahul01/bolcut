@@ -23,6 +23,8 @@ interface VideoPreviewProps {
   isPlaying: boolean;
   isLoadingProject: boolean;
   isRendering: boolean;
+  renderProgressPct?: number;
+  renderProgressStage?: string | null;
   isUploading: boolean;
   errorMessage: string | null;
   onTogglePlay: () => void;
@@ -40,6 +42,8 @@ export function VideoPreview({
   isPlaying,
   isLoadingProject,
   isRendering,
+  renderProgressPct,
+  renderProgressStage,
   isUploading,
   errorMessage,
   onTogglePlay,
@@ -159,7 +163,13 @@ export function VideoPreview({
       {isRendering && (
         <div className="absolute top-3 z-20 inline-flex items-center gap-2 rounded-full border border-[#7058C7]/30 bg-white/95 px-3.5 py-1.5 text-xs font-medium text-[#7058C7] shadow-sm">
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          Rendering updated preview… Previous revision remains playable
+          <span>
+            {renderProgressStage || "Rendering updated preview"}
+            {typeof renderProgressPct === "number" && renderProgressPct > 0
+              ? ` · ${renderProgressPct}%`
+              : "…"}
+            {" · Previous revision remains playable"}
+          </span>
         </div>
       )}
 

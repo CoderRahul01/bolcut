@@ -7,6 +7,7 @@ import {
   TranscriptSegmentSchema,
   VideoMetadataSchema,
   type EditOperation,
+  type ExecutableEditOperation,
   type Project,
   type ProjectRevision,
   type ProjectStatus,
@@ -56,6 +57,8 @@ interface RenderJobRow {
   storage_rel_path: string | null;
   download_filename: string | null;
   error: string | null;
+  progress_pct: number;
+  progress_stage: string | null;
   operations_json: string;
   command_text: string | null;
   created_at: string;
@@ -136,6 +139,8 @@ export class ProjectRepository {
         storage_rel_path TEXT,
         download_filename TEXT,
         error TEXT,
+        progress_pct INTEGER NOT NULL DEFAULT 0,
+        progress_stage TEXT,
         operations_json TEXT NOT NULL,
         command_text TEXT,
         created_at TEXT NOT NULL,
@@ -157,6 +162,17 @@ export class ProjectRepository {
         updated_at TEXT NOT NULL
       );
     `);
+
+    const cols = this.db
+      .prepare("PRAGMA table_info(render_jobs)")
+      .all() as Array<{ name: string }>;
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has("progress_pct")) {
+      this.db.exec("ALTER TABLE render_jobs ADD COLUMN progress_pct INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!colNames.has("progress_stage")) {
+      this.db.exec("ALTER TABLE render_jobs ADD COLUMN progress_stage TEXT");
+    }
   }
 
   private recoverInterruptedJobs(): void {
@@ -311,6 +327,39 @@ export class ProjectRepository {
     return this.mapRevision(row);
   }
 
+  public getRevisionReplayChain(
+    projectId: string,
+    activeRevisionNumber: number,
+  ): ExecutableEditOperation[][] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM project_revisions WHERE project_id = ? ORDER BY revision_number ASC",
+      )
+      .all(projectId) as unknown as RevisionRow[];
+    const byNum = new Map<number, ProjectRevision>();
+    for (const row of rows) {
+      const rev = this.mapRevision(row).revision;
+      byNum.set(rev.revisionNumber, rev);
+    }
+
+    const chain: ExecutableEditOperation[][] = [];
+    let cursor: number | null = activeRevisionNumber;
+    const seen = new Set<number>();
+    while (cursor !== null && cursor > 0 && !seen.has(cursor)) {
+      seen.add(cursor);
+      const rev = byNum.get(cursor);
+      if (!rev) break;
+      const execOps = rev.operations.filter(
+        (op): op is ExecutableEditOperation => op.type !== "undo",
+      );
+      if (execOps.length > 0) {
+        chain.unshift(execOps);
+      }
+      cursor = rev.parentRevisionNumber;
+    }
+    return chain;
+  }
+
   public getNextRevisionNumber(projectId: string): number {
     const row = this.db
       .prepare("SELECT MAX(revision_number) AS max_rev FROM project_revisions WHERE project_id = ?")
@@ -333,9 +382,9 @@ export class ProjectRepository {
         .prepare(
           `INSERT INTO render_jobs (
             id, project_id, kind, status, target_revision_number,
-            storage_rel_path, download_filename, error, operations_json, command_text,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, 'queued', NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
+            storage_rel_path, download_filename, error, progress_pct, progress_stage,
+            operations_json, command_text, created_at, updated_at
+          ) VALUES (?, ?, ?, 'queued', NULL, NULL, NULL, NULL, 0, 'Queued', ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -364,11 +413,58 @@ export class ProjectRepository {
     return this.getJob(params.projectId, id)!.job;
   }
 
-  public markJobRunning(jobId: string): void {
+  public markJobRunning(jobId: string, stage = "Starting FFmpeg"): void {
     const now = new Date().toISOString();
     this.db
-      .prepare("UPDATE render_jobs SET status = 'running', updated_at = ? WHERE id = ?")
-      .run(now, jobId);
+      .prepare(
+        "UPDATE render_jobs SET status = 'running', progress_pct = 1, progress_stage = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(stage, now, jobId);
+  }
+
+  public updateJobProgress(jobId: string, progressPct: number, progressStage: string): void {
+    const now = new Date().toISOString();
+    const bounded = Math.max(0, Math.min(100, Math.round(progressPct)));
+    this.db
+      .prepare(
+        `UPDATE render_jobs
+         SET progress_pct = ?, progress_stage = ?, updated_at = ?
+         WHERE id = ? AND status IN ('queued', 'running')`,
+      )
+      .run(bounded, progressStage, now, jobId);
+  }
+
+  public cancelJobPreservingRevision(params: {
+    jobId: string;
+    projectId: string;
+    reason?: string;
+  }): RenderJobRecord | null {
+    const now = new Date().toISOString();
+    const reason = params.reason || "Cancelled by user.";
+    this.db.exec("BEGIN");
+    try {
+      this.db
+        .prepare(
+          `UPDATE render_jobs
+           SET status = 'cancelled', error = ?, progress_stage = 'Cancelled', updated_at = ?
+           WHERE id = ? AND project_id = ? AND status IN ('queued', 'running')`,
+        )
+        .run(reason, now, params.jobId, params.projectId);
+
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET status = 'idle', active_job_id = NULL, last_error = NULL, updated_at = ?
+           WHERE id = ? AND active_job_id = ?`,
+        )
+        .run(now, params.projectId, params.jobId);
+
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return this.getJob(params.projectId, params.jobId);
   }
 
   public commitEditRevision(params: {
@@ -421,7 +517,7 @@ export class ProjectRepository {
       this.db
         .prepare(
           `UPDATE render_jobs
-           SET status = 'succeeded', target_revision_number = ?, updated_at = ?
+           SET status = 'succeeded', target_revision_number = ?, progress_pct = 100, progress_stage = 'Complete', updated_at = ?
            WHERE id = ?`,
         )
         .run(params.revisionNumber, now, params.jobId);
@@ -450,6 +546,8 @@ export class ProjectRepository {
                target_revision_number = ?,
                storage_rel_path = ?,
                download_filename = ?,
+               progress_pct = 100,
+               progress_stage = 'Complete',
                updated_at = ?
            WHERE id = ?`,
         )
@@ -695,6 +793,8 @@ export class ProjectRepository {
             : null,
         downloadFilename: row.download_filename,
         error: row.error,
+        progressPct: row.progress_pct ?? 0,
+        progressStage: row.progress_stage ?? null,
         operations,
         commandText: row.command_text,
         createdAt: row.created_at,
