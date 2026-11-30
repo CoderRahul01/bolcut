@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { VideoMetadata, VideoTranscript } from "@bolcut/shared";
+import { planEditCommandDeterministically } from "./index.js";
+
+const SAMPLE_META: VideoMetadata = {
+  durationSec: 30,
+  width: 1280,
+  height: 720,
+  fps: 30,
+  videoCodec: "h264",
+  audioCodec: "aac",
+  hasAudio: true,
+  bitrateBps: 500000,
+  formatName: "mp4",
+  sizeBytes: 100000,
+};
+
+test("plans English, Hindi, and Hinglish commands into typed operations", () => {
+  const cases: Array<{ cmd: string; expectedType: string; check?: (op: Record<string, unknown>) => void }> = [
+    {
+      cmd: "Remove the first five seconds.",
+      expectedType: "trim_start",
+      check: (op) => assert.equal(op.durationMs, 5000),
+    },
+    {
+      cmd: "Starting ke 5 seconds hata do.",
+      expectedType: "trim_start",
+      check: (op) => assert.equal(op.durationMs, 5000),
+    },
+    {
+      cmd: "शुरू के पांच सेकंड हटा दो",
+      expectedType: "trim_start",
+      check: (op) => assert.equal(op.durationMs, 5000),
+    },
+    {
+      cmd: "Last ke 3 seconds cut karo.",
+      expectedType: "trim_end",
+      check: (op) => assert.equal(op.durationMs, 3000),
+    },
+    {
+      cmd: "आखिरी के 3 सेकंड काट दो",
+      expectedType: "trim_end",
+      check: (op) => assert.equal(op.durationMs, 3000),
+    },
+    {
+      cmd: "Remove from 10 seconds to 15 seconds.",
+      expectedType: "cut_segment",
+      check: (op) => {
+        assert.equal(op.startMs, 10000);
+        assert.equal(op.endMs, 15000);
+      },
+    },
+    {
+      cmd: "10 se 15 seconds cut karo",
+      expectedType: "cut_segment",
+      check: (op) => {
+        assert.equal(op.startMs, 10000);
+        assert.equal(op.endMs, 15000);
+      },
+    },
+    {
+      cmd: "Meri voice clear karo.",
+      expectedType: "normalize_audio",
+    },
+    {
+      cmd: "Background noise kam karo.",
+      expectedType: "reduce_noise",
+    },
+    {
+      cmd: "Remove unnecessary pauses.",
+      expectedType: "remove_silence",
+    },
+    {
+      cmd: "Make this an Instagram Reel.",
+      expectedType: "set_aspect_ratio",
+      check: (op) => assert.equal(op.aspectRatio, "9:16"),
+    },
+    {
+      cmd: "Zoom 1.5x from 2 seconds to 6 seconds",
+      expectedType: "zoom",
+      check: (op) => {
+        assert.equal(op.startMs, 2000);
+        assert.equal(op.endMs, 6000);
+        assert.equal(op.scale, 1.5);
+      },
+    },
+    {
+      cmd: "Undo the last edit.",
+      expectedType: "undo",
+    },
+  ];
+
+  for (const tc of cases) {
+    const plan = planEditCommandDeterministically(tc.cmd, SAMPLE_META);
+    assert.equal(plan.status, "planned", `Failed on command: ${tc.cmd} (${plan.clarification})`);
+    assert.equal(plan.operations.length, 1);
+    const op = plan.operations[0]!;
+    assert.equal(op.type, tc.expectedType);
+    if (tc.check) tc.check(op as unknown as Record<string, unknown>);
+  }
+});
+
+test("plans compound instructions and clarifies ambiguous or out-of-range commands", () => {
+  const compound = planEditCommandDeterministically(
+    "Starting ke 2 seconds hata do aur background noise kam karo",
+    SAMPLE_META,
+  );
+  assert.equal(compound.status, "planned");
+  assert.equal(compound.operations.length, 2);
+  assert.equal(compound.operations[0]?.type, "trim_start");
+  assert.equal(compound.operations[1]?.type, "reduce_noise");
+
+  const ambiguous = planEditCommandDeterministically("Make it cinematic and cool", SAMPLE_META);
+  assert.equal(ambiguous.status, "clarification_needed");
+  assert.ok(ambiguous.clarification);
+
+  const missingZoomRange = planEditCommandDeterministically("Zoom in please", SAMPLE_META);
+  assert.equal(missingZoomRange.status, "clarification_needed");
+
+  const outOfRange = planEditCommandDeterministically("Remove the first 45 seconds", SAMPLE_META);
+  assert.equal(outOfRange.status, "clarification_needed");
+  assert.ok(outOfRange.clarification?.includes("30.00s"));
+});
+
+test("handles realistic Whisper multilingual Devanagari, Hinglish, filler, and hyphenated outputs", () => {
+  const realisticCases: Array<{ cmd: string; expectedType: string; durationMs?: number }> = [
+    {
+      cmd: "Okay, remove the first 5-second please.",
+      expectedType: "trim_start",
+      durationMs: 5000,
+    },
+    {
+      cmd: "स्टार्टिंग के 4 सेकंड्स हटा दो।",
+      expectedType: "trim_start",
+      durationMs: 4000,
+    },
+    {
+      cmd: "लास्ट के 3 सेकंड कट करो।",
+      expectedType: "trim_end",
+      durationMs: 3000,
+    },
+    {
+      cmd: "Cut 10-15 seconds from the clip",
+      expectedType: "cut_segment",
+    },
+    {
+      cmd: "10 से 15 सेकंड तक कट करो।",
+      expectedType: "cut_segment",
+    },
+    {
+      cmd: "मेरी वॉइस क्लियर करो।",
+      expectedType: "normalize_audio",
+    },
+    {
+      cmd: "बैकग्राउंड नॉइस कम करो।",
+      expectedType: "reduce_noise",
+    },
+    {
+      cmd: "इसे इंस्टाग्राम रील बना दो।",
+      expectedType: "set_aspect_ratio",
+    },
+    {
+      cmd: "अच्छा, अनडू कर दो।",
+      expectedType: "undo",
+    },
+  ];
+
+  for (const tc of realisticCases) {
+    const plan = planEditCommandDeterministically(tc.cmd, SAMPLE_META);
+    assert.equal(plan.status, "planned", `Failed on realistic Whisper text: ${tc.cmd} (${plan.clarification})`);
+    assert.equal(plan.operations[0]?.type, tc.expectedType);
+    if (tc.durationMs !== undefined && "durationMs" in plan.operations[0]!) {
+      assert.equal(plan.operations[0].durationMs, tc.durationMs);
+    }
+  }
+});
+
+test("extracts actionable operations from long conversational intro prompts and handles compact/transcript intents", () => {
+  const longMeta: VideoMetadata = { ...SAMPLE_META, durationSec: 240 };
+
+  // Real user failure case 1: conversational intro + trim + clarity
+  const conv1 = planEditCommandDeterministically(
+    "Okay, what I want you to do is remove the first five seconds and make my voice clearer.",
+    longMeta,
+  );
+  assert.equal(conv1.status, "planned");
+  assert.equal(conv1.operations.length, 2);
+  assert.equal(conv1.operations[0]?.type, "trim_start");
+  assert.equal(conv1.operations[1]?.type, "normalize_audio");
+
+  // Real user failure case 2: 4-minute video compact + pauses + fillers + voice clarity
+  const fakeTranscript: VideoTranscript = {
+    videoId: "00000000-0000-0000-0000-000000000001",
+    status: "completed",
+    language: "en",
+    durationSec: 240,
+    fullText: "Hello everyone my name is Rahul. Um welcome to this demo. Uh today we build BolCut.",
+    segments: [
+      {
+        start: 0,
+        end: 4.5,
+        text: "Hello everyone my name is Rahul.",
+        words: [
+          { word: "Hello", startMs: 0, endMs: 400 },
+          { word: "everyone", startMs: 450, endMs: 900 },
+          { word: "my", startMs: 950, endMs: 1100 },
+          { word: "name", startMs: 1150, endMs: 1500 },
+          { word: "is", startMs: 1550, endMs: 1700 },
+          { word: "Rahul", startMs: 1750, endMs: 2400 },
+        ],
+      },
+      {
+        start: 5,
+        end: 10,
+        text: "Um today we test BolCut. Uh let's start editing.",
+        words: [
+          { word: "Um", startMs: 5000, endMs: 5450 },
+          { word: "today", startMs: 5600, endMs: 6200 },
+          { word: "Uh", startMs: 7000, endMs: 7400 },
+          { word: "start", startMs: 7600, endMs: 8100 },
+        ],
+      },
+    ],
+    error: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const conv2 = planEditCommandDeterministically(
+    "What you need to do is, this is a four-minute video. Make it shorter and more compact, remove unnecessary pauses and filler words, and make my voice clearer.",
+    {
+      metadata: longMeta,
+      transcript: fakeTranscript,
+      estimatedSilenceSavingsSec: 25,
+    },
+  );
+  assert.equal(conv2.status, "proposal");
+  assert.ok(conv2.operations.some((o) => o.type === "remove_silence"));
+  assert.ok(conv2.operations.some((o) => o.type === "normalize_audio"));
+  assert.ok(conv2.operations.some((o) => o.type === "cut_segment"));
+  assert.ok((conv2.proposedCuts?.length ?? 0) >= 2);
+  assert.ok((conv2.estimatedDurationSec ?? 240) < 240);
+
+  // Transcript topic cut: intro removal
+  const introPlan = planEditCommandDeterministically(
+    "Jahan maine introduction diya hai, woh part hata do.",
+    { metadata: longMeta, transcript: fakeTranscript },
+  );
+  assert.equal(introPlan.status, "proposal");
+  assert.equal(introPlan.proposedCuts?.[0]?.startMs, 0);
+  assert.equal(introPlan.proposedCuts?.[0]?.endMs, 4500);
+
+  // Self-correction
+  const corrected = planEditCommandDeterministically(
+    "Remove the first 5 seconds, sorry make it 3 seconds",
+    longMeta,
+  );
+  assert.equal(corrected.status, "planned");
+  assert.equal(corrected.operations.length, 1);
+  assert.deepEqual(corrected.operations[0], { type: "trim_start", durationMs: 3000 });
+
+  // Mixed supported + unsupported communicates unsupported part cleanly
+  const mixed = planEditCommandDeterministically(
+    "Remove first 2 seconds and add background music",
+    longMeta,
+  );
+  assert.equal(mixed.status, "proposal");
+  assert.equal(mixed.operations.length, 1);
+  assert.ok((mixed.unsupportedNotes?.length ?? 0) === 1);
+});

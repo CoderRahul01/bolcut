@@ -1,0 +1,754 @@
+"use client";
+
+import type {
+  AspectFraming,
+  AspectRatio,
+  EditOperation,
+  NoiseReductionStrength,
+  ProjectDetailsResponse,
+  VideoAsset,
+  VideoMetadata,
+} from "@bolcut/shared";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Film,
+  History,
+  Loader2,
+  Maximize2,
+  PanelLeftClose,
+  Scissors,
+  Sparkles,
+  Upload,
+  Volume2,
+  ZoomIn,
+} from "lucide-react";
+import { useState } from "react";
+import { getVideoMediaUrl } from "@/lib/api";
+import { formatBytes, formatDurationCompact } from "@/lib/format";
+
+export type ToolCategory = "media" | "edit" | "audio" | "aspect" | "revisions";
+
+interface LeftToolRailProps {
+  activeTab: ToolCategory;
+  panelOpen: boolean;
+  onSelectTab: (tab: ToolCategory) => void;
+  onTogglePanel: () => void;
+  videos: VideoAsset[];
+  selectedVideo: VideoAsset | null;
+  onSelectVideo: (videoId: string) => void;
+  onUploadFile: (file: File) => void;
+  isUploading: boolean;
+  uploadError: string | null;
+  uploadSuccess: string | null;
+  projectDetails: ProjectDetailsResponse | null;
+  activeMetadata: VideoMetadata | null;
+  isRendering: boolean;
+  onApplyOperations: (ops: EditOperation[], label: string) => void;
+  onUndo: () => void;
+}
+
+const RAIL_ITEMS: Array<{
+  id: ToolCategory;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: "media", label: "Media", icon: Film },
+  { id: "edit", label: "Edit", icon: Scissors },
+  { id: "audio", label: "Audio", icon: Volume2 },
+  { id: "aspect", label: "Ratio", icon: Maximize2 },
+  { id: "revisions", label: "History", icon: History },
+];
+
+export function LeftToolRail({
+  activeTab,
+  panelOpen,
+  onSelectTab,
+  onTogglePanel,
+  videos,
+  selectedVideo,
+  onSelectVideo,
+  onUploadFile,
+  isUploading,
+  uploadError,
+  uploadSuccess,
+  projectDetails,
+  activeMetadata,
+  isRendering,
+  onApplyOperations,
+  onUndo,
+}: LeftToolRailProps) {
+  const [dragActive, setDragActive] = useState(false);
+
+  // Contextual Edit form state
+  const [trimStartSec, setTrimStartSec] = useState("2");
+  const [trimEndSec, setTrimEndSec] = useState("2");
+  const [cutStartSec, setCutStartSec] = useState("2");
+  const [cutEndSec, setCutEndSec] = useState("4");
+  const [zoomStartSec, setZoomStartSec] = useState("1");
+  const [zoomEndSec, setZoomEndSec] = useState("3");
+  const [zoomScale, setZoomScale] = useState("1.35");
+
+  // Audio state
+  const [noiseStrength, setNoiseStrength] =
+    useState<NoiseReductionStrength>("medium");
+
+  // Aspect framing state
+  const [framing, setFraming] = useState<AspectFraming>("crop");
+
+  const hasProject = Boolean(projectDetails && activeMetadata);
+  const canEdit = hasProject && !isRendering;
+  const hasAudio = Boolean(activeMetadata?.hasAudio);
+
+  function handleDrop(e: React.DragEvent<HTMLLabelElement>) {
+    e.preventDefault();
+    setDragActive(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) onUploadFile(file);
+  }
+
+  function currentRatio(): AspectRatio | null {
+    if (!activeMetadata) return null;
+    const { width, height } = activeMetadata;
+    if (width === height) return "1:1";
+    return height > width ? "9:16" : "16:9";
+  }
+
+  return (
+    <div className="flex shrink-0">
+      {/* Vertical Icon Rail */}
+      <nav
+        aria-label="Editing tools"
+        className="flex w-[64px] flex-col items-center gap-1 border-r border-[#E5E4EB] bg-white py-3"
+      >
+        {RAIL_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const isActive = panelOpen && activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                if (activeTab === item.id && panelOpen) {
+                  onTogglePanel();
+                } else {
+                  onSelectTab(item.id);
+                }
+              }}
+              className={`flex w-12 flex-col items-center gap-1 rounded-xl py-2 text-[11px] font-medium transition ${
+                isActive
+                  ? "bg-[#EEE9FA] text-[#7058C7]"
+                  : "text-[#777582] hover:bg-[#F1F2F7] hover:text-[#24232B]"
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Contextual Drawer */}
+      {panelOpen && (
+        <aside className="flex w-[276px] flex-col border-r border-[#E5E4EB] bg-white xl:w-[296px]">
+          <div className="flex h-11 shrink-0 items-center justify-between border-b border-[#E5E4EB] px-4">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#777582]">
+              {RAIL_ITEMS.find((i) => i.id === activeTab)?.label}
+            </h2>
+            <button
+              type="button"
+              onClick={onTogglePanel}
+              className="rounded-md p-1 text-[#777582] hover:bg-[#F1F2F7] hover:text-[#24232B]"
+              title="Collapse panel"
+            >
+              <PanelLeftClose className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-4">
+            {/* MEDIA TAB */}
+            {activeTab === "media" && (
+              <div className="space-y-4">
+                <label
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragActive(true);
+                  }}
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={handleDrop}
+                  className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-4 py-5 text-center transition ${
+                    dragActive
+                      ? "border-[#7058C7] bg-[#EEE9FA]/60"
+                      : "border-[#D5D3DF] bg-[#F8F9FC] hover:border-[#7058C7] hover:bg-[#EEE9FA]/30"
+                  }`}
+                >
+                  {isUploading ? (
+                    <>
+                      <Loader2 className="mb-2 h-6 w-6 animate-spin text-[#7058C7]" />
+                      <span className="text-xs font-medium text-[#24232B]">
+                        Uploading &amp; inspecting…
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <div className="mb-2 flex h-9 w-9 items-center justify-center rounded-lg bg-[#EEE9FA] text-[#7058C7]">
+                        <Upload className="h-4 w-4" />
+                      </div>
+                      <span className="text-xs font-semibold text-[#24232B]">
+                        Drop video or click to upload
+                      </span>
+                      <span className="mt-1 text-[11px] text-[#777582]">
+                        MP4, MOV, WebM, MKV, M4V
+                      </span>
+                    </>
+                  )}
+                  <input
+                    type="file"
+                    accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv,.m4v"
+                    className="hidden"
+                    disabled={isUploading}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (file) onUploadFile(file);
+                    }}
+                  />
+                </label>
+
+                {uploadError && (
+                  <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-700">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{uploadError}</span>
+                  </div>
+                )}
+
+                {uploadSuccess && (
+                  <div className="flex items-start gap-2 rounded-lg border border-[#BDD7C6] bg-[#DCEADF]/60 p-2.5 text-xs text-[#214E34]">
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{uploadSuccess}</span>
+                  </div>
+                )}
+
+                <div>
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#24232B]">
+                      Project Media ({videos.length})
+                    </span>
+                  </div>
+
+                  {videos.length === 0 ? (
+                    <p className="rounded-lg border border-[#E5E4EB] bg-[#F8F9FC] p-3 text-xs text-[#777582]">
+                      Upload your first clip to begin editing with voice or timeline tools.
+                    </p>
+                  ) : (
+                    <ul className="space-y-2">
+                      {videos.map((video) => {
+                        const isSelected = selectedVideo?.id === video.id;
+                        return (
+                          <li key={video.id}>
+                            <button
+                              type="button"
+                              onClick={() => onSelectVideo(video.id)}
+                              className={`flex w-full items-center gap-2.5 rounded-xl border p-2 text-left transition ${
+                                isSelected
+                                  ? "border-[#7058C7] bg-[#EEE9FA]/45"
+                                  : "border-[#E5E4EB] bg-white hover:bg-[#F8F9FC]"
+                              }`}
+                            >
+                              <div className="relative h-11 w-16 shrink-0 overflow-hidden rounded-md bg-[#24232B]">
+                                <video
+                                  src={`${getVideoMediaUrl(video.mediaUrl)}#t=0.1`}
+                                  muted
+                                  playsInline
+                                  preload="metadata"
+                                  className="h-full w-full object-cover"
+                                />
+                                <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 px-1 py-px font-mono text-[9px] text-white">
+                                  {formatDurationCompact(video.metadata.durationSec)}
+                                </span>
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-xs font-medium text-[#24232B]">
+                                  {video.originalFilename}
+                                </div>
+                                <div className="mt-0.5 text-[11px] text-[#777582]">
+                                  {video.metadata.width}×{video.metadata.height} ·{" "}
+                                  {formatBytes(video.sizeBytes)}
+                                </div>
+                              </div>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* EDIT TAB (Trim, Cut, Zoom) */}
+            {activeTab === "edit" && (
+              <div className="space-y-4">
+                {!hasProject && <NoVideoHint />}
+
+                <div className="rounded-xl border border-[#E5E4EB] bg-[#F8F9FC] p-3">
+                  <div className="mb-2 text-xs font-semibold text-[#24232B]">
+                    Trim Start / End
+                  </div>
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2">
+                      <label className="flex-1 text-[11px] text-[#777582]">
+                        Start (sec)
+                        <input
+                          type="number"
+                          min="0.2"
+                          step="0.5"
+                          value={trimStartSec}
+                          onChange={(e) => setTrimStartSec(e.target.value)}
+                          className="mt-1 w-full rounded-lg border border-[#E5E4EB] bg-white px-2.5 py-1.5 text-xs text-[#24232B] focus:border-[#7058C7] focus:outline-none"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={!canEdit}
+                        onClick={() => {
+                          const ms = Math.round(Number(trimStartSec) * 1000);
+                          if (ms > 0) {
+                            onApplyOperations(
+                              [{ type: "trim_start", durationMs: ms }],
+                              `Trim first ${trimStartSec}s`,
+                            );
+                          }
+                        }}
+                        className="mt-4 rounded-lg border border-[#E5E4EB] bg-white px-3 py-1.5 text-xs font-medium text-[#24232B] hover:border-[#7058C7] hover:bg-[#EEE9FA]/40 disabled:opacity-40"
+                      >
+                        Trim Start
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <label className="flex-1 text-[11px] text-[#777582]">
+                        End (sec)
+                        <input
+                          type="number"
+                          min="0.2"
+                          step="0.5"
+                          value={trimEndSec}
+                          onChange={(e) => setTrimEndSec(e.target.value)}
+                          className="mt-1 w-full rounded-lg border border-[#E5E4EB] bg-white px-2.5 py-1.5 text-xs text-[#24232B] focus:border-[#7058C7] focus:outline-none"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={!canEdit}
+                        onClick={() => {
+                          const ms = Math.round(Number(trimEndSec) * 1000);
+                          if (ms > 0) {
+                            onApplyOperations(
+                              [{ type: "trim_end", durationMs: ms }],
+                              `Trim last ${trimEndSec}s`,
+                            );
+                          }
+                        }}
+                        className="mt-4 rounded-lg border border-[#E5E4EB] bg-white px-3 py-1.5 text-xs font-medium text-[#24232B] hover:border-[#7058C7] hover:bg-[#EEE9FA]/40 disabled:opacity-40"
+                      >
+                        Trim End
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-[#E5E4EB] bg-[#F8F9FC] p-3">
+                  <div className="mb-2 text-xs font-semibold text-[#24232B]">
+                    Cut Segment
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="text-[11px] text-[#777582]">
+                      From (sec)
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        value={cutStartSec}
+                        onChange={(e) => setCutStartSec(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-[#E5E4EB] bg-white px-2.5 py-1.5 text-xs text-[#24232B] focus:border-[#7058C7] focus:outline-none"
+                      />
+                    </label>
+                    <label className="text-[11px] text-[#777582]">
+                      To (sec)
+                      <input
+                        type="number"
+                        min="0.5"
+                        step="0.5"
+                        value={cutEndSec}
+                        onChange={(e) => setCutEndSec(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-[#E5E4EB] bg-white px-2.5 py-1.5 text-xs text-[#24232B] focus:border-[#7058C7] focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!canEdit}
+                    onClick={() => {
+                      const startMs = Math.round(Number(cutStartSec) * 1000);
+                      const endMs = Math.round(Number(cutEndSec) * 1000);
+                      onApplyOperations(
+                        [{ type: "cut_segment", startMs, endMs }],
+                        `Cut ${cutStartSec}s to ${cutEndSec}s`,
+                      );
+                    }}
+                    className="mt-2.5 w-full rounded-lg bg-[#7058C7] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#5E46B5] disabled:opacity-40"
+                  >
+                    Cut Segment
+                  </button>
+                </div>
+
+                <div className="rounded-xl border border-[#E5E4EB] bg-[#F8F9FC] p-3">
+                  <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[#24232B]">
+                    <ZoomIn className="h-3.5 w-3.5 text-[#7058C7]" />
+                    Zoom Segment
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="text-[11px] text-[#777582]">
+                      Start (s)
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        value={zoomStartSec}
+                        onChange={(e) => setZoomStartSec(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-[#E5E4EB] bg-white px-2 py-1.5 text-xs text-[#24232B] focus:border-[#7058C7] focus:outline-none"
+                      />
+                    </label>
+                    <label className="text-[11px] text-[#777582]">
+                      End (s)
+                      <input
+                        type="number"
+                        min="0.5"
+                        step="0.5"
+                        value={zoomEndSec}
+                        onChange={(e) => setZoomEndSec(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-[#E5E4EB] bg-white px-2 py-1.5 text-xs text-[#24232B] focus:border-[#7058C7] focus:outline-none"
+                      />
+                    </label>
+                    <label className="text-[11px] text-[#777582]">
+                      Scale
+                      <input
+                        type="number"
+                        min="1.1"
+                        max="3"
+                        step="0.1"
+                        value={zoomScale}
+                        onChange={(e) => setZoomScale(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-[#E5E4EB] bg-white px-2 py-1.5 text-xs text-[#24232B] focus:border-[#7058C7] focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!canEdit}
+                    onClick={() => {
+                      const startMs = Math.round(Number(zoomStartSec) * 1000);
+                      const endMs = Math.round(Number(zoomEndSec) * 1000);
+                      const scale = Number(zoomScale) || 1.25;
+                      onApplyOperations(
+                        [{ type: "zoom", startMs, endMs, scale }],
+                        `Zoom ${scale}x (${zoomStartSec}s–${zoomEndSec}s)`,
+                      );
+                    }}
+                    className="mt-2.5 w-full rounded-lg border border-[#E5E4EB] bg-white px-3 py-1.5 text-xs font-medium text-[#24232B] hover:border-[#7058C7] hover:bg-[#EEE9FA]/40 disabled:opacity-40"
+                  >
+                    Apply Zoom
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* AUDIO TAB */}
+            {activeTab === "audio" && (
+              <div className="space-y-3">
+                {!hasProject ? (
+                  <NoVideoHint />
+                ) : !hasAudio ? (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+                    The active video has no audio track, so audio cleanup tools are disabled.
+                  </div>
+                ) : null}
+
+                <ActionCard
+                  title="Enhance Voice Clarity"
+                  description="Balance loudness to broadcast -16 LUFS."
+                  icon={<Sparkles className="h-4 w-4 text-[#7058C7]" />}
+                  disabled={!canEdit || !hasAudio}
+                  onClick={() =>
+                    onApplyOperations(
+                      [{ type: "normalize_audio", targetLufs: -16 }],
+                      "Meri voice clear karo",
+                    )
+                  }
+                />
+
+                <div className="rounded-xl border border-[#E5E4EB] bg-white p-3">
+                  <div className="text-xs font-semibold text-[#24232B]">
+                    Reduce Background Noise
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[#777582]">
+                    Filter room hum and steady hiss via FFmpeg afftdn.
+                  </p>
+                  <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+                    {(["light", "medium", "strong"] as const).map((level) => (
+                      <button
+                        key={level}
+                        type="button"
+                        onClick={() => setNoiseStrength(level)}
+                        className={`rounded-md border px-2 py-1 text-[11px] font-medium capitalize transition ${
+                          noiseStrength === level
+                            ? "border-[#7058C7] bg-[#EEE9FA] text-[#7058C7]"
+                            : "border-[#E5E4EB] bg-[#F8F9FC] text-[#777582] hover:text-[#24232B]"
+                        }`}
+                      >
+                        {level}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!canEdit || !hasAudio}
+                    onClick={() =>
+                      onApplyOperations(
+                        [{ type: "reduce_noise", strength: noiseStrength }],
+                        `Reduce noise (${noiseStrength})`,
+                      )
+                    }
+                    className="mt-2.5 w-full rounded-lg border border-[#E5E4EB] bg-[#F8F9FC] py-1.5 text-xs font-medium text-[#24232B] hover:border-[#7058C7] hover:bg-[#EEE9FA]/40 disabled:opacity-40"
+                  >
+                    Apply Denoise
+                  </button>
+                </div>
+
+                <ActionCard
+                  title="Remove Silences"
+                  description="Detect and cut dead air & pauses longer than 0.6s."
+                  icon={<Scissors className="h-4 w-4 text-[#7058C7]" />}
+                  disabled={!canEdit || !hasAudio}
+                  onClick={() =>
+                    onApplyOperations(
+                      [
+                        {
+                          type: "remove_silence",
+                          silenceThresholdDb: -35,
+                          minSilenceMs: 600,
+                          paddingMs: 120,
+                        },
+                      ],
+                      "Remove unnecessary pauses",
+                    )
+                  }
+                />
+              </div>
+            )}
+
+            {/* ASPECT RATIO TAB */}
+            {activeTab === "aspect" && (
+              <div className="space-y-4">
+                {!hasProject && <NoVideoHint />}
+
+                <div>
+                  <span className="text-xs font-semibold text-[#24232B]">
+                    Framing Mode
+                  </span>
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: "crop", label: "Crop to Fill" },
+                        { id: "pad", label: "Pad to Fit" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setFraming(opt.id)}
+                        className={`rounded-lg border px-2.5 py-2 text-xs font-medium transition ${
+                          framing === opt.id
+                            ? "border-[#7058C7] bg-[#EEE9FA] text-[#7058C7]"
+                            : "border-[#E5E4EB] bg-white text-[#777582] hover:text-[#24232B]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  {(
+                    [
+                      {
+                        ratio: "9:16",
+                        name: "Instagram Reel / Shorts",
+                        dims: "720 × 1280",
+                      },
+                      {
+                        ratio: "16:9",
+                        name: "YouTube Widescreen",
+                        dims: "1280 × 720",
+                      },
+                      {
+                        ratio: "1:1",
+                        name: "Square Feed Post",
+                        dims: "720 × 720",
+                      },
+                    ] as const
+                  ).map((preset) => {
+                    const active = currentRatio() === preset.ratio;
+                    return (
+                      <button
+                        key={preset.ratio}
+                        type="button"
+                        disabled={!canEdit}
+                        onClick={() =>
+                          onApplyOperations(
+                            [
+                              {
+                                type: "set_aspect_ratio",
+                                aspectRatio: preset.ratio,
+                                framing,
+                              },
+                            ],
+                            `Set aspect ratio ${preset.ratio}`,
+                          )
+                        }
+                        className={`flex w-full items-center justify-between rounded-xl border p-3 text-left transition disabled:opacity-40 ${
+                          active
+                            ? "border-[#7058C7] bg-[#EEE9FA]/50"
+                            : "border-[#E5E4EB] bg-white hover:border-[#7058C7]/60 hover:bg-[#F8F9FC]"
+                        }`}
+                      >
+                        <div>
+                          <div className="text-xs font-semibold text-[#24232B]">
+                            {preset.ratio} · {preset.name}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[#777582]">
+                            Output {preset.dims}
+                          </div>
+                        </div>
+                        {active && (
+                          <span className="rounded-full bg-[#EEE9FA] px-2 py-0.5 text-[10px] font-semibold text-[#7058C7]">
+                            Active
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* REVISIONS TAB */}
+            {activeTab === "revisions" && (
+              <div className="space-y-3">
+                {!projectDetails ? (
+                  <NoVideoHint />
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-[#24232B]">
+                        Revisions ({projectDetails.revisions.length})
+                      </span>
+                      <button
+                        type="button"
+                        disabled={
+                          projectDetails.activeRevision.revisionNumber === 0 ||
+                          isRendering
+                        }
+                        onClick={onUndo}
+                        className="text-xs font-medium text-[#7058C7] hover:underline disabled:opacity-40"
+                      >
+                        Undo active
+                      </button>
+                    </div>
+                    <ul className="space-y-2">
+                      {[...projectDetails.revisions].reverse().map((rev) => {
+                        const isActive =
+                          rev.revisionNumber ===
+                          projectDetails.project.activeRevisionNumber;
+                        return (
+                          <li
+                            key={rev.id}
+                            className={`rounded-xl border p-3 text-xs ${
+                              isActive
+                                ? "border-[#7058C7] bg-[#EEE9FA]/45"
+                                : "border-[#E5E4EB] bg-[#F8F9FC]"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between font-medium">
+                              <span className="text-[#24232B]">
+                                Rev #{rev.revisionNumber}
+                                {isActive ? " (Active)" : ""}
+                              </span>
+                              <span className="font-mono text-[11px] text-[#777582]">
+                                {formatDurationCompact(rev.metadata.durationSec)} ·{" "}
+                                {rev.metadata.width}×{rev.metadata.height}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-[11px] text-[#24232B]">
+                              {rev.summary}
+                            </p>
+                            {rev.commandText && (
+                              <p className="mt-0.5 truncate text-[11px] italic text-[#777582]">
+                                &ldquo;{rev.commandText}&rdquo;
+                              </p>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </aside>
+      )}
+    </div>
+  );
+}
+
+function NoVideoHint() {
+  return (
+    <div className="rounded-xl border border-[#E5E4EB] bg-[#F8F9FC] p-3 text-xs text-[#777582]">
+      Upload or select a video in the Media tab to enable editing controls.
+    </div>
+  );
+}
+
+function ActionCard({
+  title,
+  description,
+  icon,
+  disabled,
+  onClick,
+}: {
+  title: string;
+  description: string;
+  icon: React.ReactNode;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="flex w-full items-start gap-3 rounded-xl border border-[#E5E4EB] bg-white p-3 text-left transition hover:border-[#7058C7] hover:bg-[#EEE9FA]/30 disabled:cursor-not-allowed disabled:opacity-45"
+    >
+      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#EEE9FA]">
+        {icon}
+      </div>
+      <div>
+        <div className="text-xs font-semibold text-[#24232B]">{title}</div>
+        <div className="mt-0.5 text-[11px] text-[#777582]">{description}</div>
+      </div>
+    </button>
+  );
+}
