@@ -26,6 +26,11 @@ import {
   streamMediaFile,
 } from "../media-stream.js";
 import type { ProjectRepository } from "../projects-db.js";
+import {
+  type DemoConcurrencyGuard,
+  getSessionIdFromRequest,
+  getTotalMediaStorageBytes,
+} from "../public-demo.js";
 
 export { parseByteRange };
 
@@ -59,12 +64,30 @@ export function registerVideoRoutes(
     repo: VideoRepository;
     projectRepo?: ProjectRepository;
     pendingTasks?: Set<Promise<void>>;
+    concurrencyGuard?: DemoConcurrencyGuard;
   },
 ): void {
   const activeTranscriptLocks = new Set<string>();
-  // List all uploaded videos
-  app.get("/api/videos", async () => {
-    const videos = deps.repo.list();
+
+  function findOwnedVideo(id: string, request: FastifyRequest) {
+    const record = deps.repo.findById(id);
+    if (!record) return null;
+    if (deps.config.publicDemoMode) {
+      const sessionId = getSessionIdFromRequest(request);
+      if (!sessionId || record.sessionId !== sessionId) {
+        return null;
+      }
+    }
+    return record;
+  }
+
+  // List all uploaded videos (scoped to current session in public demo mode)
+  app.get("/api/videos", async (request: FastifyRequest) => {
+    const sessionId = deps.config.publicDemoMode ? getSessionIdFromRequest(request) : null;
+    if (deps.config.publicDemoMode && !sessionId) {
+      return { videos: [] };
+    }
+    const videos = deps.repo.list(sessionId);
     return { videos };
   });
 
@@ -80,7 +103,7 @@ export function registerVideoRoutes(
       });
     }
 
-    const record = deps.repo.findById(parsedParams.data.id);
+    const record = findOwnedVideo(parsedParams.data.id, request);
     if (!record) {
       return reply.code(404).send({
         error: {
@@ -95,6 +118,43 @@ export function registerVideoRoutes(
 
   // Upload & validate a real video file
   app.post("/api/videos", async (request: FastifyRequest, reply: FastifyReply) => {
+    const sessionId = deps.config.publicDemoMode ? getSessionIdFromRequest(request) : null;
+
+    if (deps.config.publicDemoMode && sessionId && deps.config.maxVideosPerSession !== null) {
+      const count = deps.repo.countBySession(sessionId);
+      if (count >= deps.config.maxVideosPerSession) {
+        return reply.code(429).send({
+          error: {
+            code: "SESSION_UPLOAD_LIMIT",
+            message: `Public demo allows up to ${deps.config.maxVideosPerSession} uploaded videos per session.`,
+          },
+        });
+      }
+    }
+
+    if (deps.config.publicDemoMode && deps.config.publicStorageQuotaBytes !== null) {
+      let usedBytes = await getTotalMediaStorageBytes(deps.config.storage);
+      if (usedBytes >= deps.config.publicStorageQuotaBytes) {
+        await deps.repo.evictOldestVideos(
+          60 * 60 * 1000,
+          {
+            originalsDir: deps.config.storage.originalsDir,
+            previewsDir: deps.config.storage.previewsDir,
+            exportsDir: deps.config.storage.exportsDir,
+          },
+          sessionId,
+        );
+        usedBytes = await getTotalMediaStorageBytes(deps.config.storage);
+      }
+      if (usedBytes >= deps.config.publicStorageQuotaBytes) {
+        return reply.code(507).send({
+          error: {
+            code: "STORAGE_QUOTA_EXCEEDED",
+            message: "Public demo storage quota is temporarily full. Please try again later.",
+          },
+        });
+      }
+    }
     let part;
     try {
       part = await request.file();
@@ -172,12 +232,26 @@ export function registerVideoRoutes(
       }
 
       const metadata = await probeVideo(tempPath);
+      if (
+        deps.config.maxVideoDurationSec !== null &&
+        metadata.durationSec > deps.config.maxVideoDurationSec
+      ) {
+        await cleanupTempFile(tempPath);
+        return reply.code(400).send({
+          error: {
+            code: "VIDEO_TOO_LONG",
+            message: `Uploaded video is ${metadata.durationSec.toFixed(1)}s, exceeding the ${deps.config.maxVideoDurationSec}s public demo limit.`,
+          },
+        });
+      }
+
       await moveFileSafely(tempPath, finalPath);
 
       const resolvedMime = resolvePlaybackMimeType(mimeType, originalFilename);
       const createdAt = new Date().toISOString();
       const record = deps.repo.insert({
         id: assetId,
+        sessionId,
         originalFilename,
         mimeType: resolvedMime,
         storageRelPath: relPath,
@@ -233,7 +307,7 @@ export function registerVideoRoutes(
       });
     }
 
-    const record = deps.repo.findById(parsedParams.data.id);
+    const record = findOwnedVideo(parsedParams.data.id, request);
     if (!record) {
       return reply.code(404).send({
         error: {
@@ -251,6 +325,7 @@ export function registerVideoRoutes(
       rootDir: deps.config.storage.originalsDir,
       storageRelPath: record.storageRelPath,
       contentType,
+      cacheControl: deps.config.publicDemoMode ? "private, no-store" : undefined,
     });
   };
 
@@ -265,7 +340,7 @@ export function registerVideoRoutes(
       });
     }
 
-    const record = deps.repo.findById(parsedParams.data.id);
+    const record = findOwnedVideo(parsedParams.data.id, request);
     if (!record) {
       return reply.code(404).send({
         error: { code: "VIDEO_NOT_FOUND", message: "Video asset not found." },
@@ -298,7 +373,7 @@ export function registerVideoRoutes(
       });
     }
 
-    const record = deps.repo.findById(parsedParams.data.id);
+    const record = findOwnedVideo(parsedParams.data.id, request);
     if (!record) {
       return reply.code(404).send({
         error: { code: "VIDEO_NOT_FOUND", message: "Video asset not found." },
@@ -329,15 +404,29 @@ export function registerVideoRoutes(
       return reply.code(202).send({ cached: false, transcript: existing });
     }
 
+    const sessionId = deps.config.publicDemoMode ? getSessionIdFromRequest(request) : null;
+    if (
+      deps.concurrencyGuard &&
+      !deps.concurrencyGuard.tryAcquireTranscription(sessionId, deps.config.publicDemoMode)
+    ) {
+      return reply.code(429).send({
+        error: {
+          code: "DEMO_BUSY",
+          message: "Speech recognition is busy processing another clip. Please retry in a few seconds.",
+        },
+      });
+    }
+
     activeTranscriptLocks.add(record.asset.id);
     const processing = deps.projectRepo.upsertVideoTranscriptProcessing(record.asset.id);
     const projectRepo = deps.projectRepo;
+    const sttTimeoutMs = deps.config.publicDemoMode ? 120_000 : 300_000;
 
     const jobPromise = (async () => {
       const tempWav = path.join(deps.config.storage.tmpDir, `stt-${randomUUID()}.wav`);
       const sourceVideoPath = path.join(deps.config.storage.originalsDir, record.storageRelPath);
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 300_000);
+      const timeout = setTimeout(() => controller.abort(), sttTimeoutMs);
 
       try {
         await extractAudioForTranscription(sourceVideoPath, tempWav);
@@ -386,6 +475,7 @@ export function registerVideoRoutes(
       } finally {
         clearTimeout(timeout);
         activeTranscriptLocks.delete(record.asset.id);
+        deps.concurrencyGuard?.releaseTranscription(sessionId, deps.config.publicDemoMode);
         await cleanupTempFile(tempWav);
       }
     })();

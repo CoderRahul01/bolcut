@@ -96,6 +96,16 @@ const NUMBER_WORDS: Record<string, number> = {
 };
 
 export function getPlannerMode(): PlannerMode {
+  if (
+    process.env.PUBLIC_DEMO_MODE === "true" &&
+    process.env.ALLOW_PUBLIC_LLM !== "true"
+  ) {
+    return {
+      activeProvider: "deterministic",
+      claudeConfigured: false,
+      ollamaConfigured: false,
+    };
+  }
   const claudeConfigured = Boolean(process.env.ANTHROPIC_API_KEY?.trim());
   const ollamaConfigured = Boolean(process.env.OLLAMA_BASE_URL?.trim());
   const activeProvider: PlannerProvider = claudeConfigured

@@ -1,20 +1,21 @@
 import { TranscriptResponseSchema } from "@bolcut/shared";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ApiConfig } from "../config.js";
-
-const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
+import { type DemoConcurrencyGuard, getSessionIdFromRequest } from "../public-demo.js";
 
 export function registerSpeechRoutes(
   app: FastifyInstance,
-  deps: { config: ApiConfig },
+  deps: { config: ApiConfig; concurrencyGuard?: DemoConcurrencyGuard },
 ): void {
   app.post("/api/speech/transcribe", async (request: FastifyRequest, reply: FastifyReply) => {
+    const maxAudioBytes = deps.config.maxAudioUploadBytes;
+    const maxAudioMb = Math.round(maxAudioBytes / (1024 * 1024));
     let part;
     try {
       part = await request.file({
         limits: {
           files: 1,
-          fileSize: MAX_AUDIO_UPLOAD_BYTES,
+          fileSize: maxAudioBytes,
         },
       });
     } catch (err) {
@@ -23,7 +24,7 @@ export function registerSpeechRoutes(
         return reply.code(413).send({
           error: {
             code: "AUDIO_TOO_LARGE",
-            message: "Audio recording exceeds 25 MB limit.",
+            message: `Audio recording exceeds ${maxAudioMb} MB limit.`,
           },
         });
       }
@@ -52,7 +53,7 @@ export function registerSpeechRoutes(
       return reply.code(413).send({
         error: {
           code: "AUDIO_TOO_LARGE",
-          message: "Audio recording exceeds 25 MB limit.",
+          message: `Audio recording exceeds ${maxAudioMb} MB limit.`,
         },
       });
     }
@@ -62,6 +63,19 @@ export function registerSpeechRoutes(
         error: {
           code: "EMPTY_AUDIO",
           message: "Recorded audio clip was empty.",
+        },
+      });
+    }
+
+    const sessionId = deps.config.publicDemoMode ? getSessionIdFromRequest(request) : null;
+    if (
+      deps.concurrencyGuard &&
+      !deps.concurrencyGuard.tryAcquireTranscription(sessionId, deps.config.publicDemoMode)
+    ) {
+      return reply.code(429).send({
+        error: {
+          code: "DEMO_BUSY",
+          message: "Speech service is busy handling another request. Please try again shortly.",
         },
       });
     }
@@ -86,7 +100,10 @@ export function registerSpeechRoutes(
     const speechUrl = `${deps.config.speechServiceUrl.replace(/\/$/, "")}/transcribe`;
     const startedAt = performance.now();
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 90_000);
+    const timeout = setTimeout(
+      () => controller.abort(),
+      deps.config.publicDemoMode ? 45_000 : 90_000,
+    );
 
     try {
       const upstream = await fetch(speechUrl, {
@@ -135,6 +152,7 @@ export function registerSpeechRoutes(
       });
     } finally {
       clearTimeout(timeout);
+      deps.concurrencyGuard?.releaseTranscription(sessionId, deps.config.publicDemoMode);
     }
   });
 }

@@ -56,6 +56,7 @@ interface VoiceAssistantPanelProps {
   isTranscribingVideo: boolean;
   interactionState: VoiceInteractionState;
   recordingSeconds: number;
+  maxRecordingSec?: number | null;
   commandText: string;
   onCommandTextChange: (value: string) => void;
   transcriptMeta: TranscriptResponse | null;
@@ -132,6 +133,7 @@ export function VoiceAssistantPanel({
   isTranscribingVideo,
   interactionState,
   recordingSeconds,
+  maxRecordingSec,
   commandText,
   onCommandTextChange,
   transcriptMeta,
@@ -456,7 +458,8 @@ export function VoiceAssistantPanel({
           {isListening ? (
             <>
               <Square className="h-3.5 w-3.5 fill-current" />
-              Stop Recording ({formatTimerSeconds(recordingSeconds)})
+              Stop Recording ({formatTimerSeconds(recordingSeconds)}
+              {maxRecordingSec ? ` / ${formatTimerSeconds(maxRecordingSec)}` : ""})
             </>
           ) : interactionState === "transcribing" ? (
             <>

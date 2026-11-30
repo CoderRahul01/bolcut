@@ -15,7 +15,21 @@ import type {
 } from "@bolcut/shared";
 
 export function getApiBaseUrl(): string {
-  return (process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000").replace(/\/$/, "");
+  const configured = process.env.NEXT_PUBLIC_API_URL;
+  if (configured === "same-origin" || configured === "") {
+    return "";
+  }
+  if (process.env.NEXT_PUBLIC_DEMO_MODE === "true" && !configured) {
+    return "";
+  }
+  return (configured || "http://localhost:4000").replace(/\/$/, "");
+}
+
+function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  return fetch(`${getApiBaseUrl()}${path}`, {
+    ...init,
+    credentials: "include",
+  });
 }
 
 export function getVideoMediaUrl(mediaUrl: string): string {
@@ -57,14 +71,14 @@ async function parseErrorResponse(res: Response, fallback: string): Promise<ApiR
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
-  const res = await fetch(`${getApiBaseUrl()}/health`, {
+  const res = await apiFetch("/health", {
     cache: "no-store",
   });
   return (await res.json()) as HealthResponse;
 }
 
 export async function fetchVideos(): Promise<VideoAsset[]> {
-  const res = await fetch(`${getApiBaseUrl()}/api/videos`, {
+  const res = await apiFetch("/api/videos", {
     cache: "no-store",
   });
   if (!res.ok) {
@@ -78,7 +92,7 @@ export async function uploadVideo(file: File): Promise<VideoAsset> {
   const formData = new FormData();
   formData.append("file", file);
 
-  const res = await fetch(`${getApiBaseUrl()}/api/videos`, {
+  const res = await apiFetch("/api/videos", {
     method: "POST",
     body: formData,
   });
@@ -92,7 +106,7 @@ export async function uploadVideo(file: File): Promise<VideoAsset> {
 }
 
 export async function createOrLoadProject(videoId: string): Promise<ProjectDetailsResponse> {
-  const res = await fetch(`${getApiBaseUrl()}/api/projects`, {
+  const res = await apiFetch("/api/projects", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ videoId }),
@@ -106,7 +120,7 @@ export async function createOrLoadProject(videoId: string): Promise<ProjectDetai
 }
 
 export async function fetchProject(projectId: string): Promise<ProjectDetailsResponse> {
-  const res = await fetch(`${getApiBaseUrl()}/api/projects/${projectId}`, {
+  const res = await apiFetch(`/api/projects/${projectId}`, {
     cache: "no-store",
   });
   if (!res.ok) {
@@ -122,7 +136,7 @@ export async function transcribeAudio(
   const formData = new FormData();
   formData.append("file", audioBlob, filename);
 
-  const res = await fetch(`${getApiBaseUrl()}/api/speech/transcribe`, {
+  const res = await apiFetch("/api/speech/transcribe", {
     method: "POST",
     body: formData,
   });
@@ -142,7 +156,7 @@ export type ApplyCommandResponse =
 export async function startVideoTranscription(
   videoId: string,
 ): Promise<{ cached: boolean; transcript: VideoTranscript }> {
-  const res = await fetch(`${getApiBaseUrl()}/api/videos/${videoId}/transcribe`, {
+  const res = await apiFetch(`/api/videos/${videoId}/transcribe`, {
     method: "POST",
   });
   if (!res.ok) {
@@ -154,7 +168,7 @@ export async function startVideoTranscription(
 export async function fetchVideoTranscript(
   videoId: string,
 ): Promise<{ videoId: string; transcript: VideoTranscript }> {
-  const res = await fetch(`${getApiBaseUrl()}/api/videos/${videoId}/transcript`, {
+  const res = await apiFetch(`/api/videos/${videoId}/transcript`, {
     cache: "no-store",
   });
   if (!res.ok) {
@@ -167,7 +181,7 @@ export async function planProjectCommand(
   projectId: string,
   command: string,
 ): Promise<CommandPlanResult> {
-  const res = await fetch(`${getApiBaseUrl()}/api/projects/${projectId}/plan`, {
+  const res = await apiFetch(`/api/projects/${projectId}/plan`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ command }),
@@ -184,7 +198,7 @@ export async function applyProjectCommand(
   projectId: string,
   command: string,
 ): Promise<ApplyCommandResponse> {
-  const res = await fetch(`${getApiBaseUrl()}/api/projects/${projectId}/edits`, {
+  const res = await apiFetch(`/api/projects/${projectId}/edits`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ command }),
@@ -202,7 +216,7 @@ export async function applyProjectOperations(
   operations: EditOperation[],
   command?: string,
 ): Promise<ApplyCommandResponse> {
-  const res = await fetch(`${getApiBaseUrl()}/api/projects/${projectId}/edits`, {
+  const res = await apiFetch(`/api/projects/${projectId}/edits`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ operations, command }),
@@ -216,7 +230,7 @@ export async function applyProjectOperations(
 }
 
 export async function undoProjectEdit(projectId: string): Promise<ProjectDetailsResponse> {
-  const res = await fetch(`${getApiBaseUrl()}/api/projects/${projectId}/undo`, {
+  const res = await apiFetch(`/api/projects/${projectId}/undo`, {
     method: "POST",
   });
 
@@ -230,7 +244,7 @@ export async function undoProjectEdit(projectId: string): Promise<ProjectDetails
 export async function startProjectExport(
   projectId: string,
 ): Promise<{ job: RenderJob; project: Project }> {
-  const res = await fetch(`${getApiBaseUrl()}/api/projects/${projectId}/export`, {
+  const res = await apiFetch(`/api/projects/${projectId}/export`, {
     method: "POST",
   });
 
@@ -249,7 +263,7 @@ export async function pollRenderJob(
   project: Project | null;
   activeRevision: ProjectRevision | null;
 }> {
-  const res = await fetch(`${getApiBaseUrl()}/api/projects/${projectId}/jobs/${jobId}`, {
+  const res = await apiFetch(`/api/projects/${projectId}/jobs/${jobId}`, {
     cache: "no-store",
   });
 
@@ -272,7 +286,7 @@ export async function cancelRenderJob(
   project: Project | null;
   activeRevision: ProjectRevision | null;
 }> {
-  const res = await fetch(`${getApiBaseUrl()}/api/projects/${projectId}/jobs/${jobId}/cancel`, {
+  const res = await apiFetch(`/api/projects/${projectId}/jobs/${jobId}/cancel`, {
     method: "POST",
   });
 

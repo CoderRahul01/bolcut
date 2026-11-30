@@ -25,6 +25,7 @@ import type { VideoRepository } from "./db.js";
 
 interface ProjectRow {
   id: string;
+  session_id: string | null;
   source_video_id: string;
   active_revision_number: number;
   status: ProjectStatus;
@@ -103,6 +104,7 @@ export class ProjectRepository {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY,
+        session_id TEXT,
         source_video_id TEXT NOT NULL REFERENCES videos(id),
         active_revision_number INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'idle',
@@ -173,6 +175,13 @@ export class ProjectRepository {
     if (!colNames.has("progress_stage")) {
       this.db.exec("ALTER TABLE render_jobs ADD COLUMN progress_stage TEXT");
     }
+    const projectCols = this.db
+      .prepare("PRAGMA table_info(projects)")
+      .all() as Array<{ name: string }>;
+    if (!projectCols.some((c) => c.name === "session_id")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN session_id TEXT");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_projects_session_id ON projects (session_id)");
   }
 
   private recoverInterruptedJobs(): void {
@@ -206,7 +215,7 @@ export class ProjectRepository {
       .run(now);
   }
 
-  public createProject(sourceVideoId: string): {
+  public createProject(sourceVideoId: string, sessionId?: string | null): {
     project: Project;
     revisions: ProjectRevision[];
     activeRevision: ProjectRevision;
@@ -220,16 +229,17 @@ export class ProjectRepository {
     const initialMap = createInitialTimelineMap(
       durationSecToMs(videoRecord.asset.metadata.durationSec),
     );
+    const ownerSessionId = sessionId ?? videoRecord.sessionId ?? null;
 
     this.db.exec("BEGIN");
     try {
       this.db
         .prepare(
           `INSERT INTO projects (
-            id, source_video_id, active_revision_number, status, active_job_id, last_error, created_at, updated_at
-          ) VALUES (?, ?, 0, 'idle', NULL, NULL, ?, ?)`,
+            id, session_id, source_video_id, active_revision_number, status, active_job_id, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, 0, 'idle', NULL, NULL, ?, ?)`,
         )
-        .run(projectId, sourceVideoId, now, now);
+        .run(projectId, ownerSessionId, sourceVideoId, now, now);
 
       this.db
         .prepare(
@@ -257,16 +267,31 @@ export class ProjectRepository {
     return this.getProjectDetails(projectId);
   }
 
-  public listProjects(): Project[] {
-    const rows = this.db
-      .prepare("SELECT * FROM projects ORDER BY updated_at DESC")
-      .all() as unknown as ProjectRow[];
+  public listProjects(sessionId?: string | null): Project[] {
+    const rows = sessionId
+      ? (this.db
+          .prepare("SELECT * FROM projects WHERE session_id = ? ORDER BY updated_at DESC")
+          .all(sessionId) as unknown as ProjectRow[])
+      : (this.db
+          .prepare("SELECT * FROM projects ORDER BY updated_at DESC")
+          .all() as unknown as ProjectRow[]);
     const projects: Project[] = [];
     for (const row of rows) {
       const mapped = this.mapProject(row);
       if (mapped) projects.push(mapped);
     }
     return projects;
+  }
+
+  public getProjectSessionId(projectId: string): string | null {
+    const row = this.db
+      .prepare("SELECT session_id FROM projects WHERE id = ?")
+      .get(projectId) as { session_id?: string | null } | undefined;
+    return row?.session_id ?? null;
+  }
+
+  public getVideoSessionId(videoId: string): string | null {
+    return this.videoRepo.findById(videoId)?.sessionId ?? null;
   }
 
   public findProjectById(id: string): Project | null {
@@ -277,10 +302,21 @@ export class ProjectRepository {
     return this.mapProject(row);
   }
 
-  public findLatestProjectForVideo(videoId: string): Project | null {
-    const row = this.db
-      .prepare("SELECT * FROM projects WHERE source_video_id = ? ORDER BY updated_at DESC LIMIT 1")
-      .get(videoId) as unknown as ProjectRow | undefined;
+  public findLatestProjectForVideo(
+    videoId: string,
+    sessionId?: string | null,
+  ): Project | null {
+    const row = sessionId
+      ? (this.db
+          .prepare(
+            "SELECT * FROM projects WHERE source_video_id = ? AND session_id = ? ORDER BY updated_at DESC LIMIT 1",
+          )
+          .get(videoId, sessionId) as unknown as ProjectRow | undefined)
+      : (this.db
+          .prepare(
+            "SELECT * FROM projects WHERE source_video_id = ? ORDER BY updated_at DESC LIMIT 1",
+          )
+          .get(videoId) as unknown as ProjectRow | undefined);
     if (!row) return null;
     return this.mapProject(row);
   }

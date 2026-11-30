@@ -64,17 +64,36 @@ export function registerHealthRoutes(
     const payload = HealthResponseSchema.parse({
       status: healthy ? "ok" : "degraded",
       timestamp: new Date().toISOString(),
-      ffmpeg,
-      ffprobe,
+      ffmpeg: deps.config.publicDemoMode
+        ? { available: ffmpeg.available, version: null, path: null }
+        : ffmpeg,
+      ffprobe: deps.config.publicDemoMode
+        ? { available: ffprobe.available, version: null, path: null }
+        : ffprobe,
       storage: {
         ok: storageOk,
-        dataDir: deps.config.storage.dataDir,
+        dataDir: deps.config.publicDemoMode ? "isolated" : deps.config.storage.dataDir,
       },
       database: {
         ok: dbOk,
       },
-      speech,
+      speech: deps.config.publicDemoMode
+        ? {
+            reachable: speech.reachable,
+            status: speech.status,
+            modelLoaded: speech.modelLoaded,
+            modelName: speech.modelName,
+          }
+        : speech,
       planner: getPlannerMode(),
+      publicDemo: deps.config.publicDemoMode
+        ? {
+            enabled: true,
+            maxUploadMb: Math.round(deps.config.maxUploadBytes / (1024 * 1024)),
+            maxVideoDurationSec: deps.config.maxVideoDurationSec ?? 60,
+            maxRecordingSec: deps.config.maxRecordingSec ?? 30,
+          }
+        : undefined,
     });
 
     return reply.code(healthy ? 200 : 503).send(payload);

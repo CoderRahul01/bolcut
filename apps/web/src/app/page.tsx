@@ -506,6 +506,14 @@ export default function HomePage() {
   }, []);
 
   async function handleUploadFile(file: File) {
+    const maxUploadMb = health?.publicDemo?.enabled ? health.publicDemo.maxUploadMb : null;
+    if (maxUploadMb && file.size > maxUploadMb * 1024 * 1024) {
+      setUploadError(
+        `File is ${(file.size / (1024 * 1024)).toFixed(1)} MB, exceeding the ${maxUploadMb} MB public demo limit.`,
+      );
+      return;
+    }
+
     setIsUploading(true);
     setUploadError(null);
     setUploadSuccess(null);
@@ -655,8 +663,17 @@ export default function HomePage() {
       recorder.start();
       setRecordingSeconds(0);
       setInteractionState("listening");
+      const maxRecSec = health?.publicDemo?.enabled
+        ? health.publicDemo.maxRecordingSec
+        : null;
       recordingTimerRef.current = setInterval(() => {
-        setRecordingSeconds((s) => s + 1);
+        setRecordingSeconds((s) => {
+          const next = s + 1;
+          if (maxRecSec && next >= maxRecSec && recorder.state !== "inactive") {
+            recorder.stop();
+          }
+          return next;
+        });
       }, 1000);
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
@@ -1004,6 +1021,9 @@ export default function HomePage() {
           isTranscribingVideo={isTranscribingVideo}
           interactionState={interactionState}
           recordingSeconds={recordingSeconds}
+          maxRecordingSec={
+            health?.publicDemo?.enabled ? health.publicDemo.maxRecordingSec : null
+          }
           commandText={commandText}
           onCommandTextChange={(val) => {
             setCommandText(val);

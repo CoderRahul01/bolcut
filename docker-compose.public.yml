@@ -1,0 +1,125 @@
+name: bolcut-public
+
+services:
+  speech:
+    build:
+      context: ./services/speech
+      dockerfile: Dockerfile
+    expose:
+      - "8000"
+    environment:
+      WHISPER_MODEL: ${WHISPER_MODEL:-base}
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+      WHISPER_CACHE_DIR: /models
+      HF_HOME: /models
+    volumes:
+      - bolcut_public_models:/models
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    expose:
+      - "4000"
+    environment:
+      API_PORT: 4000
+      API_HOST: 0.0.0.0
+      PUBLIC_DEMO_MODE: "true"
+      ALLOW_PUBLIC_LLM: "false"
+      CORS_ORIGIN: same-origin
+      DATA_DIR: /data
+      MAX_UPLOAD_MB: 25
+      MAX_AUDIO_UPLOAD_MB: 5
+      MAX_VIDEO_DURATION_SEC: 60
+      MAX_RECORDING_SEC: 30
+      MAX_CONCURRENT_RENDERS: 2
+      MAX_CONCURRENT_TRANSCRIPTIONS: 2
+      PUBLIC_STORAGE_QUOTA_MB: 500
+      MAX_VIDEOS_PER_SESSION: 5
+      SPEECH_SERVICE_URL: http://speech:8000
+      ANTHROPIC_API_KEY: ""
+      OLLAMA_BASE_URL: ""
+    volumes:
+      - bolcut_public_data:/data
+    depends_on:
+      speech:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: same-origin
+        NEXT_PUBLIC_DEMO_MODE: "true"
+    expose:
+      - "3000"
+    environment:
+      NEXT_PUBLIC_API_URL: same-origin
+      NEXT_PUBLIC_DEMO_MODE: "true"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  gateway:
+    image: nginx:1.27-alpine
+    ports:
+      - "127.0.0.1:${PUBLIC_GATEWAY_PORT:-8090}:80"
+    volumes:
+      - ./deploy/public-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  bolcut_public_data:
+  bolcut_public_models:

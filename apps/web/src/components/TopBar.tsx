@@ -8,7 +8,6 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
-  Scissors,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -78,17 +77,15 @@ export function TopBar({
       {/* Left: Brand, Project Name, Status, Undo */}
       <div className="flex min-w-0 items-center gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#7058C7] text-white">
-            <Scissors className="h-4 w-4" />
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-[15px] font-semibold tracking-tight text-[#24232B]">
-              BolCut
-            </span>
-            <span className="hidden text-xs font-medium text-[#777582] xl:inline">
-              Speak. Edit. Publish.
-            </span>
-          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/logo.png"
+            alt="BolCut"
+            className="h-8 w-auto select-none object-contain"
+          />
+          <span className="hidden text-xs font-medium text-[#777582] xl:inline">
+            Speak. Edit. Publish.
+          </span>
         </div>
 
         <div className="h-5 w-px bg-[#E5E4EB]" />
@@ -212,7 +209,13 @@ export function TopBar({
                 <DiagRow
                   label="SQLite & Media"
                   ok={Boolean(health?.storage.ok && health?.database.ok)}
-                  value={health?.storage.ok ? "/data mounted" : "error"}
+                  value={
+                    health?.publicDemo?.enabled
+                      ? "session-isolated"
+                      : health?.storage.ok
+                        ? "/data mounted"
+                        : "error"
+                  }
                 />
                 <DiagRow
                   label="Speech (Whisper)"
@@ -236,9 +239,18 @@ export function TopBar({
                         : "Keyless Local"
                   }
                 />
+                {health?.publicDemo?.enabled && (
+                  <DiagRow
+                    label="Demo Limits"
+                    ok={true}
+                    value={`${health.publicDemo.maxUploadMb}MB · ${health.publicDemo.maxVideoDurationSec}s · ${health.publicDemo.maxRecordingSec}s mic`}
+                  />
+                )}
               </dl>
               <p className="mt-2.5 truncate border-t border-[#E5E4EB] pt-2 font-mono text-[10px] text-[#777582]">
-                {getApiBaseUrl()}
+                {health?.publicDemo?.enabled
+                  ? "Public Demo · Same-Origin Gateway"
+                  : getApiBaseUrl() || "Same-Origin Proxy"}
               </p>
             </div>
           )}

@@ -49,6 +49,15 @@ export const PlannerModeSchema = z.object({
 
 export type PlannerMode = z.infer<typeof PlannerModeSchema>;
 
+export const PublicDemoLimitsSchema = z.object({
+  enabled: z.boolean(),
+  maxUploadMb: z.number().int().positive(),
+  maxVideoDurationSec: z.number().int().positive(),
+  maxRecordingSec: z.number().int().positive(),
+});
+
+export type PublicDemoLimits = z.infer<typeof PublicDemoLimitsSchema>;
+
 export const HealthResponseSchema = z.object({
   status: z.enum(["ok", "degraded"]),
   timestamp: z.string(),
@@ -63,6 +72,7 @@ export const HealthResponseSchema = z.object({
   }),
   speech: SpeechHealthSchema.optional(),
   planner: PlannerModeSchema.optional(),
+  publicDemo: PublicDemoLimitsSchema.optional(),
 });
 
 export type HealthResponse = z.infer<typeof HealthResponseSchema>;

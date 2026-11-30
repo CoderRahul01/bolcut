@@ -4,6 +4,10 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "BolCut — Speak. Edit. Publish.",
   description: "Voice-first deterministic AI video editor for English, Hindi, and Hinglish.",
+  icons: {
+    icon: "/icon.png",
+    apple: "/icon.png",
+  },
 };
 
 export default function RootLayout({

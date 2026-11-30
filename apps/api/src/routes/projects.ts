@@ -20,6 +20,7 @@ import { z } from "zod";
 import type { ApiConfig } from "../config.js";
 import { resolvePlaybackMimeType, streamMediaFile } from "../media-stream.js";
 import type { ProjectRepository } from "../projects-db.js";
+import { type DemoConcurrencyGuard, getSessionIdFromRequest } from "../public-demo.js";
 
 const CreateProjectBodySchema = z.object({
   videoId: z.string().uuid(),
@@ -59,10 +60,25 @@ export function registerProjectRoutes(
     config: ApiConfig;
     projectRepo: ProjectRepository;
     pendingTasks: Set<Promise<void>>;
+    concurrencyGuard?: DemoConcurrencyGuard;
   },
 ): void {
   const activeProjectLocks = new Set<string>();
   const activeJobControllers = new Map<string, AbortController>();
+
+  function isProjectOwnedByRequest(projectId: string, request: FastifyRequest): boolean {
+    if (!deps.config.publicDemoMode) return true;
+    const sessionId = getSessionIdFromRequest(request);
+    if (!sessionId) return false;
+    return deps.projectRepo.getProjectSessionId(projectId) === sessionId;
+  }
+
+  function isVideoOwnedByRequest(videoId: string, request: FastifyRequest): boolean {
+    if (!deps.config.publicDemoMode) return true;
+    const sessionId = getSessionIdFromRequest(request);
+    if (!sessionId) return false;
+    return deps.projectRepo.getVideoSessionId(videoId) === sessionId;
+  }
 
   function recoverIfOrphanedRenderingJob(projectId: string): void {
     const details = deps.projectRepo.getProjectDetails(projectId);
@@ -147,7 +163,20 @@ export function registerProjectRoutes(
       });
     }
 
-    const existing = deps.projectRepo.findLatestProjectForVideo(parsed.data.videoId);
+    const sessionId = deps.config.publicDemoMode ? getSessionIdFromRequest(request) : null;
+    if (!isVideoOwnedByRequest(parsed.data.videoId, request)) {
+      return reply.code(404).send({
+        error: {
+          code: "VIDEO_NOT_FOUND",
+          message: "Source video not found.",
+        },
+      });
+    }
+
+    const existing = deps.projectRepo.findLatestProjectForVideo(
+      parsed.data.videoId,
+      sessionId,
+    );
     if (existing) {
       const details = deps.projectRepo.getProjectDetails(existing.id);
       if (details) {
@@ -155,7 +184,7 @@ export function registerProjectRoutes(
       }
     }
 
-    const created = deps.projectRepo.createProject(parsed.data.videoId);
+    const created = deps.projectRepo.createProject(parsed.data.videoId, sessionId);
     if (!created) {
       return reply.code(404).send({
         error: {
@@ -169,8 +198,12 @@ export function registerProjectRoutes(
   });
 
   // List projects
-  app.get("/api/projects", async () => {
-    return { projects: deps.projectRepo.listProjects() };
+  app.get("/api/projects", async (request: FastifyRequest) => {
+    const sessionId = deps.config.publicDemoMode ? getSessionIdFromRequest(request) : null;
+    if (deps.config.publicDemoMode && !sessionId) {
+      return { projects: [] };
+    }
+    return { projects: deps.projectRepo.listProjects(sessionId) };
   });
 
   // Retrieve project details, revisions, active revision, and latest job
@@ -179,6 +212,12 @@ export function registerProjectRoutes(
     if (!params.success) {
       return reply.code(400).send({
         error: { code: "INVALID_PROJECT_ID", message: "Project ID must be a valid UUID." },
+      });
+    }
+
+    if (!isProjectOwnedByRequest(params.data.id, request)) {
+      return reply.code(404).send({
+        error: { code: "PROJECT_NOT_FOUND", message: "Project not found." },
       });
     }
 
@@ -257,6 +296,12 @@ export function registerProjectRoutes(
       });
     }
 
+    if (!isProjectOwnedByRequest(params.data.id, request)) {
+      return reply.code(404).send({
+        error: { code: "PROJECT_NOT_FOUND", message: "Project not found." },
+      });
+    }
+
     const result = await planWithProjectContext(params.data.id, body.data.command);
     if (!result) {
       return reply.code(404).send({
@@ -287,6 +332,12 @@ export function registerProjectRoutes(
     }
 
     const projectId = params.data.id;
+    if (!isProjectOwnedByRequest(projectId, request)) {
+      return reply.code(404).send({
+        error: { code: "PROJECT_NOT_FOUND", message: "Project not found." },
+      });
+    }
+
     const details = deps.projectRepo.getProjectDetails(projectId);
     if (!details) {
       return reply.code(404).send({
@@ -392,6 +443,19 @@ export function registerProjectRoutes(
       });
     }
 
+    const sessionId = deps.config.publicDemoMode ? getSessionIdFromRequest(request) : null;
+    if (
+      deps.concurrencyGuard &&
+      !deps.concurrencyGuard.tryAcquireRender(sessionId, deps.config.publicDemoMode)
+    ) {
+      return reply.code(429).send({
+        error: {
+          code: "DEMO_BUSY",
+          message: "Demo server is busy rendering another video. Please try again in a few seconds.",
+        },
+      });
+    }
+
     activeProjectLocks.add(projectId);
     const job = deps.projectRepo.createRenderJob({
       projectId,
@@ -425,6 +489,7 @@ export function registerProjectRoutes(
           operations: executableOps,
           purpose: "preview",
           signal: abortController.signal,
+          timeoutMs: deps.config.renderTimeoutMs,
           onProgress: (pct, stage) => {
             deps.projectRepo.updateJobProgress(job.id, pct, stage);
           },
@@ -462,6 +527,7 @@ export function registerProjectRoutes(
       } finally {
         activeJobControllers.delete(job.id);
         activeProjectLocks.delete(projectId);
+        deps.concurrencyGuard?.releaseRender(sessionId, deps.config.publicDemoMode);
       }
     })();
 
@@ -482,6 +548,11 @@ export function registerProjectRoutes(
         error: { code: "INVALID_PROJECT_ID", message: "Project ID must be a valid UUID." },
       });
     }
+    if (!isProjectOwnedByRequest(params.data.id, request)) {
+      return reply.code(404).send({
+        error: { code: "PROJECT_NOT_FOUND", message: "Project not found." },
+      });
+    }
     return performUndo(params.data.id, reply);
   });
 
@@ -495,6 +566,12 @@ export function registerProjectRoutes(
     }
 
     const projectId = params.data.id;
+    if (!isProjectOwnedByRequest(projectId, request)) {
+      return reply.code(404).send({
+        error: { code: "PROJECT_NOT_FOUND", message: "Project not found." },
+      });
+    }
+
     const details = deps.projectRepo.getProjectDetails(projectId);
     if (!details) {
       return reply.code(404).send({
@@ -520,6 +597,19 @@ export function registerProjectRoutes(
         error: {
           code: "ACTIVE_REVISION_MISSING",
           message: "Active project revision record could not be loaded.",
+        },
+      });
+    }
+
+    const sessionId = deps.config.publicDemoMode ? getSessionIdFromRequest(request) : null;
+    if (
+      deps.concurrencyGuard &&
+      !deps.concurrencyGuard.tryAcquireRender(sessionId, deps.config.publicDemoMode)
+    ) {
+      return reply.code(429).send({
+        error: {
+          code: "DEMO_BUSY",
+          message: "Demo server is busy exporting another video. Please try again in a few seconds.",
         },
       });
     }
@@ -599,6 +689,7 @@ export function registerProjectRoutes(
       } finally {
         activeJobControllers.delete(job.id);
         activeProjectLocks.delete(projectId);
+        deps.concurrencyGuard?.releaseRender(sessionId, deps.config.publicDemoMode);
       }
     })();
 
@@ -617,6 +708,11 @@ export function registerProjectRoutes(
     if (!params.success) {
       return reply.code(400).send({
         error: { code: "INVALID_PARAMS", message: "Invalid projectId or jobId UUID." },
+      });
+    }
+    if (!isProjectOwnedByRequest(params.data.id, request)) {
+      return reply.code(404).send({
+        error: { code: "PROJECT_NOT_FOUND", message: "Project not found." },
       });
     }
 
@@ -644,6 +740,11 @@ export function registerProjectRoutes(
       if (!params.success) {
         return reply.code(400).send({
           error: { code: "INVALID_PARAMS", message: "Invalid projectId or jobId UUID." },
+        });
+      }
+      if (!isProjectOwnedByRequest(params.data.id, request)) {
+        return reply.code(404).send({
+          error: { code: "PROJECT_NOT_FOUND", message: "Project not found." },
         });
       }
 
@@ -685,6 +786,11 @@ export function registerProjectRoutes(
           error: { code: "INVALID_PARAMS", message: "Invalid project ID or revision number." },
         });
       }
+      if (!isProjectOwnedByRequest(params.data.id, request)) {
+        return reply.code(404).send({
+          error: { code: "PROJECT_NOT_FOUND", message: "Project not found." },
+        });
+      }
 
       const revRecord = deps.projectRepo.getRevisionRecord(params.data.id, params.data.rev);
       if (!revRecord) {
@@ -707,6 +813,7 @@ export function registerProjectRoutes(
           : deps.config.storage.previewsDir,
         storageRelPath: revRecord.storageRelPath,
         contentType,
+        cacheControl: deps.config.publicDemoMode ? "private, no-store" : undefined,
       });
     },
   );
@@ -719,6 +826,11 @@ export function registerProjectRoutes(
       if (!params.success) {
         return reply.code(400).send({
           error: { code: "INVALID_PARAMS", message: "Invalid projectId or jobId UUID." },
+        });
+      }
+      if (!isProjectOwnedByRequest(params.data.id, request)) {
+        return reply.code(404).send({
+          error: { code: "PROJECT_NOT_FOUND", message: "Project not found." },
         });
       }
 
@@ -740,6 +852,7 @@ export function registerProjectRoutes(
         storageRelPath: jobRecord.storageRelPath,
         contentType: "video/mp4",
         downloadFilename,
+        cacheControl: deps.config.publicDemoMode ? "private, no-store" : undefined,
       });
     },
   );
