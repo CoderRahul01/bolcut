@@ -6,7 +6,7 @@ This document describes the isolated public demonstration deployment of BolCut r
 
 ## Live Demonstration URL
 
-- **Public HTTPS URL**: `https://logic-cloudy-lite-voted.trycloudflare.com`
+- **Public HTTPS URL**: `https://chairman-speaker-grill-interests.trycloudflare.com`
 - **Local Public Gateway**: `http://127.0.0.1:8090` (loopback-only; not bound on `0.0.0.0`)
 - **Tunnel Mode**: Cloudflare Quick Tunnel (`cloudflared tunnel --url http://127.0.0.1:8090 --no-autoupdate`)
 
