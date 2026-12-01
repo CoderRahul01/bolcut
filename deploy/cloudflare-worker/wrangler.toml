@@ -1,0 +1,19 @@
+name = "bolcut-edge-gateway"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+
+routes = [
+  { pattern = "bolcut.unideploy.in/*", zone_name = "unideploy.in" }
+]
+
+[ai]
+binding = "AI"
+
+[[kv_namespaces]]
+binding = "BOLCUT_EDGE_KV"
+id = "f67f6e76240540a38b4be3c63dab4dad"
+
+[[d1_databases]]
+binding = "BOLCUT_EDGE_DB"
+database_name = "bolcut-edge-db"
+database_id = "a03e8123-bf60-416a-9d53-8b87e937b9b6"

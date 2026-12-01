@@ -6,11 +6,16 @@ This document describes the isolated public demonstration deployment of BolCut r
 
 ## Live Demonstration URL
 
-- **Public HTTPS URL**: `https://fiber-pocket-senators-implemented.trycloudflare.com`
+- **Permanent Public HTTPS URL**: `https://bolcut.unideploy.in`
+- **Cloudflare Edge Status Endpoint**: `https://bolcut.unideploy.in/edge-status`
 - **Local Public Gateway**: `http://127.0.0.1:8090` (loopback-only; not bound on `0.0.0.0`)
-- **Tunnel Mode**: Cloudflare Quick Tunnel (`cloudflared tunnel --url http://127.0.0.1:8090 --no-autoupdate`)
+- **Cloudflare Edge Stack (`deploy/cloudflare-worker/`)**:
+  - **Named Cloudflare Tunnel (`bolcut`)**: permanent `CNAME bolcut.unideploy.in` routed to `32efbd76-0a64-46cc-b7c3-d869e80c6a33.cfargotunnel.com` (survives restarts without changing URL; credentials kept outside git in `~/.cloudflared/`).
+  - **Cloudflare Worker (`bolcut-edge-gateway`)**: caches static assets (`/_next/static/*`, `/logo.png`) at edge PoPs, forces `Cache-Control: private, no-store, max-age=0` + security headers on `/api/*` and media streams, and renders a branded auto-refresh fallback page if the origin briefly restarts.
+  - **Cloudflare Workers AI (`env.AI`)**: edge GPU fallback endpoint (`POST /__edge-ai/plan`, bearer-protected via Worker Secret `CF_EDGE_AI_SECRET`) running `@cf/meta/llama-3.3-70b-instruct-fp8-fast` and `@cf/qwen/qwen2.5-coder-32b-instruct` inside BolCut's Harness Cascade.
+  - **Cloudflare KV (`BOLCUT_EDGE_KV`) & D1 (`bolcut-edge-db`)**: stores non-PII edge PoP telemetry, route latency metrics, and last Workers AI invocation status without touching private video/audio bytes.
 
-> **Important**: Because this uses a free Quick Tunnel (`trycloudflare.com`) forwarding to this MacBook Air, the Mac tunnel remains active **only while this Mac is awake, online, and both the `bolcut-public` Docker stack and `cloudflared` process are running**. If you shut down or close the laptop, deploy `deploy/Dockerfile.standalone` to a free cloud host (see **Laptop-Off 24/7 Cloud Deployment** below).
+> **Important**: `https://bolcut.unideploy.in` uses a permanent domain DNS route pointing to this Mac's Named Cloudflare Tunnel, so the hostname never changes on restart; keep Docker Desktop and your Mac awake/online until judging completes. For laptop-independent hosting, see **Laptop-Off 24/7 Cloud Deployment** below.
 
 ---
 

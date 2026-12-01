@@ -42,9 +42,10 @@ export const SpeechHealthSchema = z.object({
 export type SpeechHealth = z.infer<typeof SpeechHealthSchema>;
 
 export const PlannerModeSchema = z.object({
-  activeProvider: z.enum(["deterministic", "claude", "openrouter", "ollama"]),
+  activeProvider: z.enum(["deterministic", "claude", "openrouter", "cloudflare", "ollama"]),
   claudeConfigured: z.boolean(),
   openrouterConfigured: z.boolean().optional(),
+  cloudflareConfigured: z.boolean().optional(),
   ollamaConfigured: z.boolean(),
 });
 

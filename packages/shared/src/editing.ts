@@ -242,6 +242,7 @@ export const PlannerProviderSchema = z.enum([
   "deterministic",
   "claude",
   "openrouter",
+  "cloudflare",
   "ollama",
 ]);
 export type PlannerProvider = z.infer<typeof PlannerProviderSchema>;

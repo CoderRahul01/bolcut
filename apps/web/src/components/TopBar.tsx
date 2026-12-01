@@ -236,9 +236,11 @@ export function TopBar({
                       ? "OpenRouter Cascade + Local"
                       : health?.planner?.activeProvider === "claude"
                         ? "Claude + Local"
-                        : health?.planner?.activeProvider === "ollama"
-                          ? "Ollama + Local"
-                          : "Keyless Local"
+                        : health?.planner?.activeProvider === "cloudflare"
+                          ? "Cloudflare AI + Local"
+                          : health?.planner?.activeProvider === "ollama"
+                            ? "Ollama + Local"
+                            : "Keyless Local"
                   }
                 />
                 {health?.publicDemo?.enabled && (

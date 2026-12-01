@@ -436,3 +436,81 @@ test("OpenRouter Harness cascades past 402/429 into free tier, repairs invalid J
     }
   }
 });
+
+test("Cloudflare Workers AI Edge Gateway integrates into Propose-Probe-Compose Harness cleanly", async () => {
+  const prevEnv = {
+    CF_WORKERS_AI_URL: process.env.CF_WORKERS_AI_URL,
+    CF_EDGE_AI_SECRET: process.env.CF_EDGE_AI_SECRET,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    PUBLIC_DEMO_MODE: process.env.PUBLIC_DEMO_MODE,
+  };
+  const prevFetch = globalThis.fetch;
+
+  process.env.CF_WORKERS_AI_URL = "https://bolcut.unideploy.in/__edge-ai/plan";
+  process.env.CF_EDGE_AI_SECRET = "test-cf-secret";
+  delete process.env.ANTHROPIC_API_KEY;
+  delete process.env.OPENROUTER_API_KEY;
+  delete process.env.PUBLIC_DEMO_MODE;
+
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        text: JSON.stringify({
+          status: "proposal",
+          operations: [
+            { type: "cut_segment", startMs: 1200, endMs: 1450 },
+            { type: "remove_silence", silenceThresholdDb: -35, minSilenceMs: 450, paddingMs: 100 },
+          ],
+          explanation: "Removed spoken filler and dead air via Cloudflare Workers AI.",
+        }),
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )) as typeof fetch;
+
+  try {
+    const mode = getPlannerMode();
+    assert.equal(mode.activeProvider, "cloudflare");
+    assert.equal(mode.cloudflareConfigured, true);
+
+    const transcript: VideoTranscript = {
+      videoId: "00000000-0000-0000-0000-000000000003",
+      status: "completed",
+      language: "en",
+      durationSec: 15,
+      fullText: "Hello uh test",
+      segments: [
+        {
+          start: 0,
+          end: 4,
+          text: "Hello uh test",
+          words: [
+            { word: "Hello", startMs: 200, endMs: 600 },
+            { word: "uh", startMs: 1200, endMs: 1450 },
+            { word: "test", startMs: 1900, endMs: 2400 },
+          ],
+        },
+      ],
+      error: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const plan = await planEditCommand("Remove pauses and filler words", {
+      metadata: { ...SAMPLE_META, durationSec: 15 },
+      transcript,
+    });
+    assert.equal(plan.provider, "cloudflare");
+    assert.equal(plan.modelUsed, "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    assert.ok(plan.operations.some((o) => o.type === "cut_segment" && o.startMs === 1200));
+    assert.ok(plan.operations.some((o) => o.type === "remove_silence"));
+  } finally {
+    globalThis.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

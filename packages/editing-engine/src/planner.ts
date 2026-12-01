@@ -105,21 +105,27 @@ export function getPlannerMode(): PlannerMode {
       activeProvider: "deterministic",
       claudeConfigured: false,
       openrouterConfigured: false,
+      cloudflareConfigured: false,
       ollamaConfigured: false,
     };
   }
   const claudeConfigured = Boolean(process.env.ANTHROPIC_API_KEY?.trim());
   const openrouterConfigured = Boolean(process.env.OPENROUTER_API_KEY?.trim());
+  const cloudflareConfigured = Boolean(
+    process.env.CF_WORKERS_AI_URL?.trim() && process.env.CF_EDGE_AI_SECRET?.trim(),
+  );
   const ollamaConfigured = Boolean(process.env.OLLAMA_BASE_URL?.trim());
   const order = getProviderCascadeOrder({
     claudeConfigured,
     openrouterConfigured,
+    cloudflareConfigured,
     ollamaConfigured,
   });
   return {
     activeProvider: order[0] ?? "deterministic",
     claudeConfigured,
     openrouterConfigured,
+    cloudflareConfigured,
     ollamaConfigured,
   };
 }
@@ -127,19 +133,23 @@ export function getPlannerMode(): PlannerMode {
 function getProviderCascadeOrder(flags: {
   claudeConfigured: boolean;
   openrouterConfigured: boolean;
+  cloudflareConfigured: boolean;
   ollamaConfigured: boolean;
-}): Array<"openrouter" | "claude" | "ollama"> {
+}): Array<"openrouter" | "claude" | "cloudflare" | "ollama"> {
   const priority = process.env.PLANNER_PRIORITY?.trim().toLowerCase();
-  const baseOrder: Array<"openrouter" | "claude" | "ollama"> =
+  const baseOrder: Array<"openrouter" | "claude" | "cloudflare" | "ollama"> =
     priority === "claude"
-      ? ["claude", "openrouter", "ollama"]
-      : priority === "ollama"
-        ? ["ollama", "openrouter", "claude"]
-        : ["openrouter", "claude", "ollama"];
+      ? ["claude", "openrouter", "cloudflare", "ollama"]
+      : priority === "cloudflare"
+        ? ["cloudflare", "claude", "openrouter", "ollama"]
+        : priority === "ollama"
+          ? ["ollama", "cloudflare", "openrouter", "claude"]
+          : ["openrouter", "claude", "cloudflare", "ollama"];
 
   return baseOrder.filter((provider) => {
     if (provider === "openrouter") return flags.openrouterConfigured;
     if (provider === "claude") return flags.claudeConfigured;
+    if (provider === "cloudflare") return flags.cloudflareConfigured;
     return flags.ollamaConfigured;
   });
 }
@@ -1151,7 +1161,7 @@ function resolveOpenRouterModels(): string[] {
 
 function validateLlmResult(
   rawJsonText: string,
-  provider: "claude" | "openrouter" | "ollama",
+  provider: "claude" | "openrouter" | "cloudflare" | "ollama",
   fallback: CommandPlanResult,
   context: PlanContext,
   modelUsed?: string,
@@ -1306,7 +1316,7 @@ function validateLlmResult(
  * Anthropic Claude, and local Ollama models.
  */
 async function runHarnessedChat(
-  provider: "openrouter" | "claude" | "ollama",
+  provider: "openrouter" | "claude" | "cloudflare" | "ollama",
   models: string[],
   commandText: string,
   context: PlanContext,
@@ -1507,11 +1517,58 @@ async function tryOllamaPlanner(
   );
 }
 
+async function tryCloudflareWorkersAiPlanner(
+  commandText: string,
+  context: PlanContext,
+  fallback: CommandPlanResult,
+): Promise<CommandPlanResult | null> {
+  const edgeUrl = process.env.CF_WORKERS_AI_URL?.trim();
+  const edgeSecret = process.env.CF_EDGE_AI_SECRET?.trim();
+  if (!edgeUrl || !edgeSecret) return null;
+
+  const models = [
+    process.env.CF_WORKERS_AI_MODEL?.trim(),
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "@cf/qwen/qwen2.5-coder-32b-instruct",
+  ].filter((m, idx, arr): m is string => Boolean(m) && arr.indexOf(m) === idx);
+
+  return runHarnessedChat(
+    "cloudflare",
+    models,
+    commandText,
+    context,
+    fallback,
+    async (model, systemPrompt, messages, signal) => {
+      const res = await fetch(edgeUrl, {
+        method: "POST",
+        signal,
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${edgeSecret}`,
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 2048,
+          temperature: 0.1,
+          messages: [{ role: "system", content: systemPrompt }, ...messages],
+        }),
+      });
+      if (!res.ok) {
+        return { ok: false, retryNextModel: res.status !== 401 && res.status !== 403 };
+      }
+      const body = (await res.json()) as { text?: string };
+      const text = body.text?.trim();
+      return text ? { ok: true, text } : { ok: false, retryNextModel: true };
+    },
+    18_000,
+  );
+}
+
 /**
  * Provider-independent intelligent planner:
  * Runs deterministic hybrid intent extraction first, then executes the configured
  * Propose -> Probe -> Repair -> Compose harness across OpenRouter (frontier + `:free`
- * cascade), direct Anthropic Claude, and local Ollama models.
+ * cascade), direct Anthropic Claude, Cloudflare Workers AI, and local Ollama models.
  */
 export async function planEditCommand(
   commandText: string,
@@ -1553,6 +1610,7 @@ export async function planEditCommand(
   const order = getProviderCascadeOrder({
     claudeConfigured: mode.claudeConfigured,
     openrouterConfigured: Boolean(mode.openrouterConfigured),
+    cloudflareConfigured: Boolean(mode.cloudflareConfigured),
     ollamaConfigured: mode.ollamaConfigured,
   });
 
@@ -1562,7 +1620,9 @@ export async function planEditCommand(
         ? await tryOpenRouterPlanner(commandText, context, deterministic)
         : provider === "claude"
           ? await tryClaudePlanner(commandText, context, deterministic)
-          : await tryOllamaPlanner(commandText, context, deterministic);
+          : provider === "cloudflare"
+            ? await tryCloudflareWorkersAiPlanner(commandText, context, deterministic)
+            : await tryOllamaPlanner(commandText, context, deterministic);
     if (result) return result;
   }
 
