@@ -4,6 +4,11 @@
 
 BolCut is a voice-first AI video editing web application built for the **Scaler × Wispr Build for Bharat** hackathon. Creators upload a video, speak natural editing instructions in **English, Hindi, or Hinglish** (via the built-in microphone / Faster Whisper or Wispr Flow dictation), preview deterministic FFmpeg-rendered edits on a synchronized timeline, undo revisions, and export a faststart MP4—with **zero required API keys or `.env` configuration**.
 
+> **Live Demo & Submission Links**
+> - **Live Web App (Active Public HTTPS Demo)**: https://fiber-pocket-senators-implemented.trycloudflare.com
+> - **YouTube Walkthrough**: https://youtu.be/Qtc3cVmY_2Y
+> - **Local One-Command Startup**: `docker compose up --build` → http://localhost:3000 (starts cleanly with no `.env` required; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for public isolation & architecture details)
+
 ---
 
 ## The Creator Accessibility Problem
