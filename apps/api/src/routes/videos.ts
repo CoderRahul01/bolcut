@@ -395,8 +395,11 @@ export function registerVideoRoutes(
       });
     }
 
+    const query = request.query as { force?: string } | undefined;
+    const forceRetranscribe = query?.force === "1" || query?.force === "true";
+
     const existing = deps.projectRepo.getVideoTranscript(record.asset.id);
-    if (existing?.status === "completed") {
+    if (!forceRetranscribe && existing?.status === "completed") {
       return reply.code(200).send({ cached: true, transcript: existing });
     }
 

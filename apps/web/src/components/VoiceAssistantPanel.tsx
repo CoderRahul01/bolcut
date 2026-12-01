@@ -166,11 +166,13 @@ export function VoiceAssistantPanel({
   const badge = STATE_BADGE_MAP[interactionState];
 
   const plannerLabel =
-    plannerMode?.activeProvider === "claude"
-      ? "Claude + Local Planner"
-      : plannerMode?.activeProvider === "ollama"
-        ? "Ollama + Local Planner"
-        : "Keyless Local Planner";
+    plannerMode?.activeProvider === "openrouter"
+      ? "OpenRouter Harness + Local"
+      : plannerMode?.activeProvider === "claude"
+        ? "Claude + Local Planner"
+        : plannerMode?.activeProvider === "ollama"
+          ? "Ollama + Local Planner"
+          : "Keyless Local Planner";
 
   return (
     <aside className="flex min-h-0 w-[328px] shrink-0 flex-col border-l border-[#E5E4EB] bg-white xl:w-[368px]">

@@ -1,0 +1,83 @@
+# Single-container deployment image for laptop-independent cloud hosting
+# (e.g., Hugging Face Spaces Docker 16GB Free Tier, Render, Railway, or Fly.io).
+# Starts nginx + Python Faster Whisper + Fastify API + Next.js Web on $PORT (default 7860).
+
+FROM node:22-bookworm-slim AS web-builder
+RUN corepack enable && corepack prepare pnpm@10.30.0 --activate
+WORKDIR /app
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/shared/package.json ./packages/shared/package.json
+COPY packages/editing-engine/package.json ./packages/editing-engine/package.json
+COPY apps/api/package.json ./apps/api/package.json
+COPY apps/web/package.json ./apps/web/package.json
+
+RUN pnpm install --frozen-lockfile
+
+COPY packages/shared ./packages/shared
+COPY packages/editing-engine ./packages/editing-engine
+COPY apps/api ./apps/api
+COPY apps/web ./apps/web
+
+ENV NEXT_PUBLIC_API_URL=same-origin
+ENV NEXT_PUBLIC_DEMO_MODE=true
+
+RUN pnpm build && pnpm --filter @bolcut/web build
+
+FROM python:3.11-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg nginx ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Node.js 22 runtime + pnpm
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
+
+WORKDIR /app
+
+# Speech service dependencies & app
+COPY services/speech/requirements.txt ./services/speech/requirements.txt
+RUN pip install --no-cache-dir -r ./services/speech/requirements.txt
+COPY services/speech/app ./services/speech/app
+
+# Monorepo JS runtime artifacts & workspace node_modules
+COPY --from=web-builder /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=web-builder /app/node_modules ./node_modules
+COPY --from=web-builder /app/packages ./packages
+COPY --from=web-builder /app/apps/api ./apps/api
+COPY --from=web-builder /app/apps/web/.next/standalone ./apps/web-standalone
+COPY --from=web-builder /app/apps/web/.next/static ./apps/web-standalone/apps/web/.next/static
+COPY --from=web-builder /app/apps/web/public ./apps/web-standalone/apps/web/public
+
+COPY deploy/nginx-standalone.conf /etc/nginx/conf.d/default.conf
+COPY deploy/start-standalone.sh /app/start-standalone.sh
+RUN chmod +x /app/start-standalone.sh \
+    && rm -f /etc/nginx/sites-enabled/default \
+    && mkdir -p /data/db /data/originals /data/previews /data/exports /data/tmp /models
+
+ENV NODE_ENV=production
+ENV PORT=7860
+ENV PUBLIC_DEMO_MODE=true
+ENV ALLOW_PUBLIC_LLM=true
+ENV CORS_ORIGIN=same-origin
+ENV DATA_DIR=/data
+ENV SPEECH_SERVICE_URL=http://127.0.0.1:8000
+ENV WHISPER_MODEL=base
+ENV WHISPER_COMPUTE_TYPE=int8
+ENV WHISPER_DEVICE=cpu
+ENV WHISPER_CACHE_DIR=/models
+ENV HF_HOME=/models
+ENV MAX_UPLOAD_MB=100
+ENV MAX_AUDIO_UPLOAD_MB=10
+ENV MAX_VIDEO_DURATION_SEC=240
+ENV MAX_RECORDING_SEC=45
+ENV MAX_CONCURRENT_RENDERS=2
+ENV MAX_CONCURRENT_TRANSCRIPTIONS=2
+ENV PUBLIC_STORAGE_QUOTA_MB=1500
+ENV MAX_VIDEOS_PER_SESSION=8
+
+EXPOSE 7860
+
+CMD ["/app/start-standalone.sh"]

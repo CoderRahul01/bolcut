@@ -20,6 +20,7 @@ import {
 import {
   findFillerWordCuts,
   findTopicCutCandidates,
+  mapSourceRangeToCurrentTimeline,
 } from "./transcript-analyzer.js";
 
 export interface PlanContext {
@@ -103,21 +104,44 @@ export function getPlannerMode(): PlannerMode {
     return {
       activeProvider: "deterministic",
       claudeConfigured: false,
+      openrouterConfigured: false,
       ollamaConfigured: false,
     };
   }
   const claudeConfigured = Boolean(process.env.ANTHROPIC_API_KEY?.trim());
+  const openrouterConfigured = Boolean(process.env.OPENROUTER_API_KEY?.trim());
   const ollamaConfigured = Boolean(process.env.OLLAMA_BASE_URL?.trim());
-  const activeProvider: PlannerProvider = claudeConfigured
-    ? "claude"
-    : ollamaConfigured
-      ? "ollama"
-      : "deterministic";
-  return {
-    activeProvider,
+  const order = getProviderCascadeOrder({
     claudeConfigured,
+    openrouterConfigured,
+    ollamaConfigured,
+  });
+  return {
+    activeProvider: order[0] ?? "deterministic",
+    claudeConfigured,
+    openrouterConfigured,
     ollamaConfigured,
   };
+}
+
+function getProviderCascadeOrder(flags: {
+  claudeConfigured: boolean;
+  openrouterConfigured: boolean;
+  ollamaConfigured: boolean;
+}): Array<"openrouter" | "claude" | "ollama"> {
+  const priority = process.env.PLANNER_PRIORITY?.trim().toLowerCase();
+  const baseOrder: Array<"openrouter" | "claude" | "ollama"> =
+    priority === "claude"
+      ? ["claude", "openrouter", "ollama"]
+      : priority === "ollama"
+        ? ["ollama", "openrouter", "claude"]
+        : ["openrouter", "claude", "ollama"];
+
+  return baseOrder.filter((provider) => {
+    if (provider === "openrouter") return flags.openrouterConfigured;
+    if (provider === "claude") return flags.claudeConfigured;
+    return flags.ollamaConfigured;
+  });
 }
 
 function normalizeDigits(text: string): string {
@@ -174,7 +198,7 @@ function isConversationalContextClause(rawClause: string): boolean {
     /^(?:what you need to do is|what i want you to do is|i want you to|i need you to|can you|could you|ek kaam karo|sunno|dekho)$/,
     /^(?:this is|it is|it's|we have|i have|yeh ek|ye ek)\s+(?:a|an)?\s*[\w\s:-]{0,30}\b(?:video|clip|recording|footage)\b$/,
     /^(?:this video is|the video is|video is)\s+(?:too\s+long|around\s+[\w\s]+long|[\w\s]+\s+long)$/,
-    /^(?:i want it to look good|make it nice|keep the main content|preserve the main content|don't cut important parts)$/,
+    /^(?:i want it to look good|make it nice|keep the main content|preserve the main content|don't cut important parts|without removing (?:the )?important content|keep (?:the )?important content|do it properly|without any interventions)$/,
   ];
 
   return patterns.some((p) => p.test(clause));
@@ -333,9 +357,9 @@ function parseSingleClause(
     };
   }
 
-  // 3. Filler words intent
+  // 3. Filler words / ums / uhs / stutters / Whisper "pillar words" intent
   if (
-    /\b(filler\s*words?|fillers|umm+|uhh+|um+|uh+|repeated\s+(?:filler\s+)?words?|uh\s+sounds|um\s+sounds|bekar\s+words)\b/i.test(
+    /\b(filler\s*words?|pillar\s*words?|filter\s*words?|fillers|ums?|uhs?|umm+|uhh+|erms?|hesitations?|stutters?|repeated\s+(?:filler\s+)?words?|uh\s+sounds|um\s+sounds|bekar\s+words)\b/i.test(
       clause,
     ) ||
     clause.includes("फिलर")
@@ -642,7 +666,26 @@ function splitConversationalClauses(text: string): string[] {
     )
     .filter(Boolean);
 
-  return rawParts.length > 0 ? rawParts : [normalized];
+  // Merge orphan Whisper comma splits like "Remove first, two seconds" -> "Remove first two seconds"
+  const mergedParts: string[] = [];
+  for (const part of rawParts) {
+    const prev = mergedParts[mergedParts.length - 1];
+    if (
+      prev &&
+      /^(?:remove|cut|trim|delete)\s+(?:the\s+)?(?:first|last|start|starting|end|ending)$/i.test(
+        prev,
+      ) &&
+      /^(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|ek|do|teen|char|paanch|das)\s*(?:s|sec|seconds?|m|min|minutes?)?$/i.test(
+        part,
+      )
+    ) {
+      mergedParts[mergedParts.length - 1] = `${prev} ${part}`;
+    } else {
+      mergedParts.push(part);
+    }
+  }
+
+  return mergedParts.length > 0 ? mergedParts : [normalized];
 }
 
 function dedupeOperations(ops: EditOperation[]): EditOperation[] {
@@ -981,87 +1024,394 @@ const LlmPlanResponseSchema = z.object({
   unsupportedNotes: z.array(z.string()).optional(),
 });
 
-function buildLlmSystemPrompt(context: PlanContext): string {
+function buildLlmSystemPrompt(context: PlanContext, fallback?: CommandPlanResult): string {
   const meta = context.metadata;
   const durationMs = meta ? durationSecToMs(meta.durationSec) : null;
-  const transcriptLines = context.transcript?.segments
-    ?.slice(0, 40)
-    .map(
-      (s) =>
-        `[${Math.round(s.start * 1000)}-${Math.round(s.end * 1000)}ms] ${s.text}`,
-    )
-    .join("\n");
+  const effectiveDurationMs = durationMs ?? 3_600_000;
+  let transcriptBudget = 28_000;
+  const transcriptLines: string[] = [];
+
+  for (const seg of context.transcript?.segments ?? []) {
+    const segSourceStart = Math.round(seg.start * 1000);
+    const segSourceEnd = Math.round(seg.end * 1000);
+    const words = seg.words ?? [];
+
+    let line = "";
+    if (words.length > 0) {
+      const mappedWords: string[] = [];
+      for (const w of words) {
+        const mappedWord = mapSourceRangeToCurrentTimeline(
+          w.startMs,
+          w.endMs,
+          context.timelineMap,
+          effectiveDurationMs,
+          50,
+        );
+        if (!mappedWord) continue;
+        mappedWords.push(`${w.word.trim()}@${mappedWord.startMs}-${mappedWord.endMs}`);
+      }
+      if (mappedWords.length === 0) continue;
+      line = mappedWords.join(" ");
+    } else {
+      const mappedSeg = mapSourceRangeToCurrentTimeline(
+        segSourceStart,
+        segSourceEnd,
+        context.timelineMap,
+        effectiveDurationMs,
+        50,
+      );
+      if (!mappedSeg) continue;
+      line = `[${mappedSeg.startMs}-${mappedSeg.endMs}ms] ${seg.text}`;
+    }
+
+    if (transcriptBudget - line.length < 0 && transcriptLines.length >= 12) {
+      break;
+    }
+    transcriptBudget -= line.length;
+    transcriptLines.push(line);
+  }
+
+  const fallbackHint =
+    fallback && fallback.operations.length > 0
+      ? `Baseline deterministic operations: ${JSON.stringify(fallback.operations)}. You may keep, refine, add, or replace cuts based on the transcript.`
+      : "";
 
   return [
-    "You are BolCut's intent planner. Translate English, Hindi, or Hinglish conversational instructions into strict JSON editing plans.",
-    "Never generate shell commands or FFmpeg CLI flags. Output ONLY one JSON object.",
-    "Supported operation schemas:",
+    "You are BolCut's AI video editing planner. Translate English, Hindi, or Hinglish voice commands into strict JSON editing plans.",
+    "Never generate shell commands or FFmpeg flags. Output ONLY one valid JSON object.",
+    "Supported operation schemas (timestamps in integer milliseconds):",
     '- {"type":"trim_start","durationMs":int}',
     '- {"type":"trim_end","durationMs":int}',
     '- {"type":"cut_segment","startMs":int,"endMs":int}',
-    '- {"type":"remove_silence","silenceThresholdDb":-35,"minSilenceMs":600,"paddingMs":120}',
+    '- {"type":"remove_silence","silenceThresholdDb":-35,"minSilenceMs":450,"paddingMs":100}',
     '- {"type":"normalize_audio","targetLufs":-16}',
     '- {"type":"reduce_noise","strength":"light"|"medium"|"strong"}',
     '- {"type":"zoom","startMs":int,"endMs":int,"scale":1.25}',
     '- {"type":"set_aspect_ratio","aspectRatio":"16:9"|"9:16"|"1:1","framing":"crop"|"pad"}',
     '- {"type":"undo"}',
-    "JSON output format:",
-    '{"status":"planned"|"proposal"|"clarification_needed","operations":[...],"proposedCuts":[{"startMs":0,"endMs":1000,"reason":"...","textSnippet":"...","confidence":"high"|"medium"}],"explanation":"...","clarification":"...","warnings":[],"unsupportedNotes":[]}',
-    "Use status='proposal' for transcript-based cuts or compact-video plans so the user can review before rendering.",
+    "JSON output format (keep JSON compact — avoid prose filler; proposedCuts may be omitted if operations already lists cut_segment):",
+    '{"status":"planned"|"proposal"|"clarification_needed","operations":[...],"explanation":"short 1-line summary","clarification":"...","warnings":[],"unsupportedNotes":[]}',
+    "Editing rules:",
+    "1. When cutting 'ums', 'uhs', filler words, stutters, or false starts, inspect the word@startMs-endMs timestamps and emit non-overlapping cut_segment ops (shrink bounds by ~15-20ms if tightly adjacent to spoken words so speech isn't clipped).",
+    "2. Put cut_segment operations BEFORE remove_silence so all source-timeline cuts run in a single FFmpeg pass.",
+    "3. When asked to remove pauses/silences or make a video shorter/compact, include remove_silence (with minSilenceMs 450, paddingMs 100) AND filler/false-start cuts without cutting core educational/meaningful content.",
+    "4. Use status='proposal' whenever cut_segment (from transcript) or remove_silence compacting is included so the user can review cuts; use status='planned' for direct timestamp/audio/aspect edits.",
+    "5. Unsupported visual effects (background music, captions, stickers, VFX) go in unsupportedNotes rather than inventing fake ops; still execute all supported parts of the request cleanly.",
     durationMs ? `Active video: durationMs=${durationMs}, width=${meta?.width}, height=${meta?.height}, hasAudio=${meta?.hasAudio}, revision=${context.activeRevisionNumber ?? 0}.` : "",
     context.previousCommands?.length
       ? `Previous commands: ${context.previousCommands.slice(-3).join(" | ")}`
       : "",
-    transcriptLines ? `Video transcript segments:\n${transcriptLines}` : "",
+    fallbackHint,
+    transcriptLines.length > 0 ? `Video transcript (with word ms timestamps):\n${transcriptLines.join("\n")}` : "",
   ]
     .filter(Boolean)
     .join("\n");
 }
 
+type ProbeResult =
+  | { ok: true; result: CommandPlanResult }
+  | { ok: false; diagnostic: string };
+
+type ChatTurn = { role: "user" | "assistant"; content: string };
+
+type ModelInvokeOutcome =
+  | { ok: true; text: string }
+  | { ok: false; retryNextModel: boolean };
+
+const DEFAULT_OPENROUTER_FRONTIER_MODELS = [
+  "anthropic/claude-haiku-4.5",
+  "google/gemini-2.5-flash",
+  "openai/gpt-4o-mini",
+];
+
+const DEFAULT_OPENROUTER_FREE_MODELS = [
+  "openrouter/free",
+  "meta-llama/llama-3.3-70b-instruct:free",
+  "qwen/qwen-2.5-72b-instruct:free",
+  "google/gemma-3-27b-it:free",
+  "mistralai/mistral-small-3.1-24b-instruct:free",
+];
+
+function resolveOpenRouterModels(): string[] {
+  const custom = process.env.OPENROUTER_MODELS?.split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  if (custom && custom.length > 0) {
+    return Array.from(new Set(custom));
+  }
+  const single = process.env.OPENROUTER_MODEL?.trim();
+  const freeOnly = process.env.OPENROUTER_FREE_ONLY === "true";
+  const list = [
+    ...(single ? [single] : []),
+    ...(freeOnly ? [] : DEFAULT_OPENROUTER_FRONTIER_MODELS),
+    ...DEFAULT_OPENROUTER_FREE_MODELS,
+  ];
+  return Array.from(new Set(list));
+}
+
 function validateLlmResult(
   rawJsonText: string,
-  provider: "claude" | "ollama",
+  provider: "claude" | "openrouter" | "ollama",
   fallback: CommandPlanResult,
-  metadata?: VideoMetadata,
-): CommandPlanResult | null {
+  context: PlanContext,
+  modelUsed?: string,
+): ProbeResult {
+  const metadata = context.metadata;
   const jsonMatch = rawJsonText.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) return null;
+  if (!jsonMatch) {
+    return { ok: false, diagnostic: "No JSON object found in output." };
+  }
 
-  const parsed = LlmPlanResponseSchema.safeParse(JSON.parse(jsonMatch[0]));
-  if (!parsed.success) return null;
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(jsonMatch[0]);
+  } catch (err) {
+    return {
+      ok: false,
+      diagnostic: `Malformed JSON (${err instanceof Error ? err.message : "parse error"}). Ensure valid compact JSON without trailing truncation.`,
+    };
+  }
+  const parsed = LlmPlanResponseSchema.safeParse(parsedJson);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return {
+      ok: false,
+      diagnostic: `Schema validation failed at ${issue?.path.join(".") || "root"}: ${issue?.message ?? "invalid fields"}.`,
+    };
+  }
 
   const data = parsed.data;
   if (data.status === "clarification_needed" || data.operations.length === 0) {
-    return CommandPlanResultSchema.parse({
-      status: "clarification_needed",
-      operations: [],
-      explanation: data.explanation || "Instruction requires clarification.",
-      clarification: data.clarification || fallback.clarification,
-      provider,
-      warnings: data.warnings,
-      unsupportedNotes: data.unsupportedNotes,
-    });
+    return {
+      ok: true,
+      result: CommandPlanResultSchema.parse({
+        status: "clarification_needed",
+        operations: [],
+        explanation: data.explanation || "Instruction requires clarification.",
+        clarification: data.clarification || fallback.clarification,
+        provider,
+        modelUsed,
+        warnings: data.warnings,
+        unsupportedNotes: data.unsupportedNotes,
+      }),
+    };
   }
 
-  if (metadata && data.operations.every((o) => o.type !== "undo")) {
-    const nonCuts = data.operations.filter((o) => o.type !== "cut_segment");
-    if (nonCuts.length > 0 && data.operations.length === nonCuts.length) {
+  const maxDurationMs = metadata ? durationSecToMs(metadata.durationSec) : null;
+  let candidateOps = data.operations.filter((op) => {
+    if (op.type === "cut_segment") {
+      if (op.endMs - op.startMs < 50) return false;
+      if (maxDurationMs !== null && op.endMs > maxDurationMs) return false;
+    }
+    return true;
+  });
+
+  // Compose step (Harness pattern): merge any high-confidence deterministic filler cuts
+  // not covered by the model so fast/free models never miss verbatim "um"/"uh" tokens.
+  const highConfFillers = (fallback.proposedCuts ?? []).filter((c) => c.confidence === "high");
+  const modelCuts = candidateOps.filter(
+    (o): o is Extract<EditOperation, { type: "cut_segment" }> => o.type === "cut_segment",
+  );
+  const extraFillers: CutCandidate[] = [];
+  for (const filler of highConfFillers) {
+    const overlapsModel = modelCuts.some(
+      (m) => !(filler.endMs <= m.startMs || filler.startMs >= m.endMs),
+    );
+    if (!overlapsModel) {
+      extraFillers.push(filler);
+      candidateOps = [
+        ...candidateOps,
+        { type: "cut_segment", startMs: filler.startMs, endMs: filler.endMs },
+      ];
+    }
+  }
+
+  const sanitizedOps = dedupeOperations(candidateOps);
+  if (sanitizedOps.length === 0) {
+    return {
+      ok: false,
+      diagnostic:
+        "All candidate operations were filtered as out-of-range or invalid micro-cuts (< 50ms).",
+    };
+  }
+
+  if (metadata && sanitizedOps.every((o) => o.type !== "undo")) {
+    const nonCuts = sanitizedOps.filter((o) => o.type !== "cut_segment");
+    if (nonCuts.length > 0 && sanitizedOps.length === nonCuts.length) {
       validateOperationsSequence(nonCuts, metadata);
     }
   }
 
-  return CommandPlanResultSchema.parse({
-    status: data.status,
-    operations: data.operations,
-    proposedCuts: data.proposedCuts,
-    explanation:
-      data.explanation || data.operations.map(describeOperation).join(" → "),
-    clarification: data.clarification,
-    provider,
-    originalDurationSec: metadata?.durationSec,
-    warnings: data.warnings,
-    unsupportedNotes: data.unsupportedNotes,
-  });
+  const cutOps = sanitizedOps.filter(
+    (o): o is Extract<EditOperation, { type: "cut_segment" }> => o.type === "cut_segment",
+  );
+  const baseProposed: CutCandidate[] =
+    data.proposedCuts && data.proposedCuts.length > 0
+      ? data.proposedCuts.filter(
+          (c) => c.endMs > c.startMs && (maxDurationMs === null || c.endMs <= maxDurationMs),
+        )
+      : cutOps.map((c) => ({
+          startMs: c.startMs,
+          endMs: c.endMs,
+          reason: "Selected by AI planner",
+          confidence: "medium" as const,
+        }));
+  const mergedProposed = [...baseProposed, ...extraFillers].sort(
+    (a, b) => a.startMs - b.startMs,
+  );
+  const proposedCuts: CutCandidate[] | undefined =
+    mergedProposed.length > 0 ? mergedProposed : undefined;
+
+  const originalDurationSec = metadata?.durationSec;
+  let estimatedDurationSec = originalDurationSec;
+  if (originalDurationSec !== undefined) {
+    const cutSavingsSec = cutOps.reduce((sum, c) => sum + (c.endMs - c.startMs) / 1000, 0);
+    const silenceSavingsSec = sanitizedOps.some((o) => o.type === "remove_silence")
+      ? (context.estimatedSilenceSavingsSec ?? 0)
+      : 0;
+    const trimSavingsSec = sanitizedOps.reduce((sum, op) => {
+      if (op.type === "trim_start" || op.type === "trim_end") {
+        return sum + op.durationMs / 1000;
+      }
+      return sum;
+    }, 0);
+    estimatedDurationSec = Math.max(
+      0.5,
+      Math.round((originalDurationSec - cutSavingsSec - silenceSavingsSec - trimSavingsSec) * 100) /
+        100,
+    );
+  }
+
+  return {
+    ok: true,
+    result: CommandPlanResultSchema.parse({
+      status: data.status,
+      operations: sanitizedOps,
+      proposedCuts: proposedCuts && proposedCuts.length > 0 ? proposedCuts : undefined,
+      explanation:
+        data.explanation || sanitizedOps.map(describeOperation).join(" → "),
+      clarification: data.clarification,
+      provider,
+      modelUsed,
+      originalDurationSec,
+      estimatedDurationSec,
+      warnings: data.warnings,
+      unsupportedNotes: data.unsupportedNotes,
+    }),
+  };
+}
+
+/**
+ * Shared Propose -> Probe -> Repair -> Compose harness loop across OpenRouter,
+ * Anthropic Claude, and local Ollama models.
+ */
+async function runHarnessedChat(
+  provider: "openrouter" | "claude" | "ollama",
+  models: string[],
+  commandText: string,
+  context: PlanContext,
+  fallback: CommandPlanResult,
+  invokeModel: (
+    model: string,
+    systemPrompt: string,
+    messages: ChatTurn[],
+    signal: AbortSignal,
+  ) => Promise<ModelInvokeOutcome>,
+  timeoutMs: number,
+): Promise<CommandPlanResult | null> {
+  const systemPrompt = buildLlmSystemPrompt(context, fallback);
+
+  for (const model of models) {
+    const messages: ChatTurn[] = [{ role: "user", content: commandText }];
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const outcome = await invokeModel(
+          model,
+          systemPrompt,
+          messages,
+          controller.signal,
+        );
+        if (!outcome.ok) {
+          if (outcome.retryNextModel) break;
+          return null;
+        }
+        const probe = validateLlmResult(
+          outcome.text,
+          provider,
+          fallback,
+          context,
+          model,
+        );
+        if (probe.ok) return probe.result;
+
+        messages.push({ role: "assistant", content: outcome.text });
+        messages.push({
+          role: "user",
+          content: `Probe check failed: ${probe.diagnostic} Output ONLY one valid compact JSON object matching the exact BolCut schema, with no markdown fences and no extra fields.`,
+        });
+      } catch {
+        break;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  }
+  return null;
+}
+
+async function tryOpenRouterPlanner(
+  commandText: string,
+  context: PlanContext,
+  fallback: CommandPlanResult,
+): Promise<CommandPlanResult | null> {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey) return null;
+
+  const baseUrl = (process.env.OPENROUTER_BASE_URL?.trim() || "https://openrouter.ai/api/v1").replace(
+    /\/$/,
+    "",
+  );
+  const models = resolveOpenRouterModels();
+
+  return runHarnessedChat(
+    "openrouter",
+    models,
+    commandText,
+    context,
+    fallback,
+    async (model, systemPrompt, messages, signal) => {
+      const res = await fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        signal,
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${apiKey}`,
+          "http-referer": process.env.OPENROUTER_REFERER?.trim() || "https://bolcut.local",
+          "x-title": "BolCut Video Editor Harness",
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 4096,
+          temperature: 0.1,
+          messages: [{ role: "system", content: systemPrompt }, ...messages],
+        }),
+      });
+      if (!res.ok) {
+        // 401/403 means invalid key; 402/404/429/5xx cascades cleanly to next frontier or `:free` model
+        const retryNextModel = res.status !== 401 && res.status !== 403;
+        return { ok: false, retryNextModel };
+      }
+      const body = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const text = body.choices?.[0]?.message?.content?.trim();
+      return text ? { ok: true, text } : { ok: false, retryNextModel: true };
+    },
+    22_000,
+  );
 }
 
 async function tryClaudePlanner(
@@ -1072,36 +1422,45 @@ async function tryClaudePlanner(
   const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
   if (!apiKey) return null;
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10_000);
-  try {
-    const res = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
-        model: process.env.ANTHROPIC_MODEL || "claude-3-5-haiku-latest",
-        max_tokens: 600,
-        system: buildLlmSystemPrompt(context),
-        messages: [{ role: "user", content: commandText }],
-      }),
-    });
-    if (!res.ok) return null;
-    const body = (await res.json()) as {
-      content?: Array<{ type: string; text?: string }>;
-    };
-    const rawText = body.content?.find((c) => c.type === "text")?.text?.trim();
-    if (!rawText) return null;
-    return validateLlmResult(rawText, "claude", fallback, context.metadata);
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
+  const modelCandidates = [
+    process.env.ANTHROPIC_MODEL?.trim(),
+    "claude-haiku-4-5-20251001",
+    "claude-sonnet-4-20250514",
+  ].filter((m, idx, arr): m is string => Boolean(m) && arr.indexOf(m) === idx);
+
+  return runHarnessedChat(
+    "claude",
+    modelCandidates,
+    commandText,
+    context,
+    fallback,
+    async (model, systemPrompt, messages, signal) => {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        signal,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 4096,
+          system: systemPrompt,
+          messages,
+        }),
+      });
+      if (!res.ok) {
+        return { ok: false, retryNextModel: res.status === 404 || res.status >= 500 || res.status === 429 };
+      }
+      const body = (await res.json()) as {
+        content?: Array<{ type: string; text?: string }>;
+      };
+      const text = body.content?.find((c) => c.type === "text")?.text?.trim();
+      return text ? { ok: true, text } : { ok: false, retryNextModel: true };
+    },
+    25_000,
+  );
 }
 
 async function tryOllamaPlanner(
@@ -1112,41 +1471,47 @@ async function tryOllamaPlanner(
   const baseUrl = process.env.OLLAMA_BASE_URL?.trim();
   if (!baseUrl) return null;
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12_000);
-  try {
-    const res = await fetch(`${baseUrl.replace(/\/$/, "")}/api/chat`, {
-      method: "POST",
-      signal: controller.signal,
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: process.env.OLLAMA_MODEL || "llama3.2",
-        stream: false,
-        format: "json",
-        messages: [
-          { role: "system", content: buildLlmSystemPrompt(context) },
-          { role: "user", content: commandText },
-        ],
-      }),
-    });
-    if (!res.ok) return null;
-    const body = (await res.json()) as {
-      message?: { content?: string };
-    };
-    const rawText = body.message?.content?.trim();
-    if (!rawText) return null;
-    return validateLlmResult(rawText, "ollama", fallback, context.metadata);
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
+  const models = (process.env.OLLAMA_MODELS || process.env.OLLAMA_MODEL || "llama3.2")
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  return runHarnessedChat(
+    "ollama",
+    models.length > 0 ? models : ["llama3.2"],
+    commandText,
+    context,
+    fallback,
+    async (model, systemPrompt, messages, signal) => {
+      const res = await fetch(`${baseUrl.replace(/\/$/, "")}/api/chat`, {
+        method: "POST",
+        signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model,
+          stream: false,
+          format: "json",
+          messages: [{ role: "system", content: systemPrompt }, ...messages],
+        }),
+      });
+      if (!res.ok) {
+        return { ok: false, retryNextModel: true };
+      }
+      const body = (await res.json()) as {
+        message?: { content?: string };
+      };
+      const text = body.message?.content?.trim();
+      return text ? { ok: true, text } : { ok: false, retryNextModel: true };
+    },
+    14_000,
+  );
 }
 
 /**
  * Provider-independent intelligent planner:
- * Runs deterministic hybrid intent extraction first, and optionally enriches
- * complex or ambiguous instructions via Claude or Ollama when configured.
+ * Runs deterministic hybrid intent extraction first, then executes the configured
+ * Propose -> Probe -> Repair -> Compose harness across OpenRouter (frontier + `:free`
+ * cascade), direct Anthropic Claude, and local Ollama models.
  */
 export async function planEditCommand(
   commandText: string,
@@ -1167,23 +1532,38 @@ export async function planEditCommand(
     return deterministic;
   }
 
-  // Invoke optional LLM when deterministic parsing needs clarification or has partial unsupported notes
+  const isTranscriptSemanticRequest =
+    context.transcript?.status === "completed" &&
+    /\b(um|uh|filler|pillar|compact|shorter|pause|silence|stutter|repeat|topic|section|part|content|important|smooth|cut|intro)\b/i.test(
+      commandText,
+    );
+
+  // Invoke LLM cascade when clarification is needed, partial unsupported notes exist,
+  // or a transcript-aware semantic/filler request benefits from LLM inspection.
   const shouldConsultLlm =
     deterministic.status === "clarification_needed" ||
-    Boolean(deterministic.unsupportedNotes?.length);
+    Boolean(deterministic.unsupportedNotes?.length) ||
+    Boolean(deterministic.clarification) ||
+    isTranscriptSemanticRequest;
 
   if (!shouldConsultLlm) {
     return deterministic;
   }
 
-  if (mode.claudeConfigured) {
-    const claudeResult = await tryClaudePlanner(commandText, context, deterministic);
-    if (claudeResult) return claudeResult;
-  }
+  const order = getProviderCascadeOrder({
+    claudeConfigured: mode.claudeConfigured,
+    openrouterConfigured: Boolean(mode.openrouterConfigured),
+    ollamaConfigured: mode.ollamaConfigured,
+  });
 
-  if (mode.ollamaConfigured) {
-    const ollamaResult = await tryOllamaPlanner(commandText, context, deterministic);
-    if (ollamaResult) return ollamaResult;
+  for (const provider of order) {
+    const result =
+      provider === "openrouter"
+        ? await tryOpenRouterPlanner(commandText, context, deterministic)
+        : provider === "claude"
+          ? await tryClaudePlanner(commandText, context, deterministic)
+          : await tryOllamaPlanner(commandText, context, deterministic);
+    if (result) return result;
   }
 
   return deterministic;

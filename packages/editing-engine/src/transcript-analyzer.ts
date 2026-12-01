@@ -51,22 +51,23 @@ export function mapSourceMsToOutputMs(
   return null;
 }
 
-function mapSourceRangeToCurrentTimeline(
+export function mapSourceRangeToCurrentTimeline(
   sourceStartMs: number,
   sourceEndMs: number,
   timelineMap: readonly TimelineSegment[] | undefined,
   currentDurationMs: number,
+  minDurationMs = 50,
 ): { startMs: number; endMs: number } | null {
   if (!timelineMap || timelineMap.length === 0) {
     const s = Math.max(0, sourceStartMs);
     const e = Math.min(currentDurationMs, sourceEndMs);
-    return e - s >= 80 ? { startMs: s, endMs: e } : null;
+    return e - s >= minDurationMs ? { startMs: s, endMs: e } : null;
   }
 
   for (const seg of timelineMap) {
     const overlapStart = Math.max(sourceStartMs, seg.sourceStartMs);
     const overlapEnd = Math.min(sourceEndMs, seg.sourceEndMs);
-    if (overlapEnd - overlapStart >= 80) {
+    if (overlapEnd - overlapStart >= minDurationMs) {
       return {
         startMs: seg.outputStartMs + (overlapStart - seg.sourceStartMs),
         endMs: seg.outputStartMs + (overlapEnd - seg.sourceStartMs),
@@ -84,31 +85,44 @@ const SINGLE_FILLER_WORDS = new Set([
   "uhh",
   "uhhh",
   "er",
+  "erm",
   "err",
   "ah",
   "ahh",
+  "eh",
+  "mm",
+  "mmm",
+  "mhm",
   "hm",
   "hmm",
   "hmmm",
   "matlab",
-  "umm...",
-  "uh...",
   "अं",
   "उम",
+  "उह",
   "हम्",
+  "मतलब",
 ]);
 
 const HINGLISH_DISCOURSE_FILLERS = new Set([
   "basically",
   "actually",
   "literally",
+  "honestly",
   "sooo",
+]);
+
+const TWO_WORD_FILLER_PHRASES = new Set([
+  "you know",
+  "i mean",
+  "sort of",
+  "kind of",
 ]);
 
 function normalizeToken(word: string): string {
   return word
     .toLowerCase()
-    .replace(/^[\s.,!?;:'"()[\]।-]+|[\s.,!?;:'"()[\]।-]+$/g, "")
+    .replace(/^[\s.,!?;:'"()[\]।…-]+|[\s.,!?;:'"()[\]।…-]+$/g, "")
     .trim();
 }
 
@@ -124,7 +138,7 @@ export function findFillerWordCuts(
   const currentDurationMs = durationSecToMs(metadata.durationSec);
   const rawCuts: CutCandidate[] = [];
 
-  for (const seg of transcript.segments) {
+  for (const [segmentIndex, seg] of transcript.segments.entries()) {
     const words = seg.words ?? [];
     for (let i = 0; i < words.length; i++) {
       const w = words[i]!;
@@ -132,54 +146,81 @@ export function findFillerWordCuts(
       if (!norm) continue;
 
       const durMs = w.endMs - w.startMs;
-      if (durMs < 100 || durMs > 2200) continue;
+      if (durMs < 50 || durMs > 2500) continue;
 
       const prevNorm = i > 0 ? normalizeToken(words[i - 1]!.word) : "";
       const nextNorm = i + 1 < words.length ? normalizeToken(words[i + 1]!.word) : "";
+      const prevEnd =
+        i > 0
+          ? words[i - 1]!.endMs
+          : transcript.segments[segmentIndex - 1]?.words?.at(-1)?.endMs;
+      const nextStart =
+        i + 1 < words.length
+          ? words[i + 1]!.startMs
+          : transcript.segments[segmentIndex + 1]?.words?.[0]?.startMs;
+      const prevGap = prevEnd !== undefined ? w.startMs - prevEnd : 300;
+      const nextGap = nextStart !== undefined ? nextStart - w.endMs : 300;
 
       let reason: string | null = null;
       let confidence: "high" | "medium" = "high";
 
-      if (SINGLE_FILLER_WORDS.has(norm)) {
+      if (SINGLE_FILLER_WORDS.has(norm) || /^(?:u+m+|u+h+|e+r+m?|a+h+|h+m+)$/.test(norm)) {
         reason = `Spoken filler ("${norm}")`;
         confidence = "high";
       } else if (
-        norm === "you" &&
-        nextNorm === "know" &&
-        words[i + 1]!.endMs - w.startMs <= 1200
+        nextNorm &&
+        TWO_WORD_FILLER_PHRASES.has(`${norm} ${nextNorm}`) &&
+        words[i + 1]!.endMs - w.startMs <= 1300
       ) {
-        const mapped = mapSourceRangeToCurrentTimeline(
-          w.startMs,
-          words[i + 1]!.endMs,
-          timelineMap,
-          currentDurationMs,
-        );
-        if (mapped) {
-          rawCuts.push({
-            startMs: mapped.startMs,
-            endMs: mapped.endMs,
-            reason: 'Filler phrase ("you know")',
-            textSnippet: `${w.word} ${words[i + 1]!.word}`,
-            confidence: "medium",
-          });
+        const w2 = words[i + 1]!;
+        const afterStart =
+          i + 2 < words.length
+            ? words[i + 2]!.startMs
+            : transcript.segments[segmentIndex + 1]?.words?.[0]?.startMs;
+        const afterGap = afterStart !== undefined ? afterStart - w2.endMs : 300;
+        const safeStart = prevGap < 45 ? w.startMs + 20 : Math.max(0, w.startMs - 10);
+        const safeEnd = afterGap < 45 ? w2.endMs - 20 : w2.endMs + 10;
+        if (safeEnd - safeStart >= 80) {
+          const mapped = mapSourceRangeToCurrentTimeline(
+            safeStart,
+            safeEnd,
+            timelineMap,
+            currentDurationMs,
+          );
+          if (mapped) {
+            rawCuts.push({
+              startMs: mapped.startMs,
+              endMs: mapped.endMs,
+              reason: `Filler phrase ("${norm} ${nextNorm}")`,
+              textSnippet: `${w.word} ${w2.word}`,
+              confidence: "medium",
+            });
+          }
         }
         i += 1;
         continue;
+      } else if (
+        norm === "like" &&
+        prevGap >= 110 &&
+        nextGap >= 110 &&
+        durMs >= 140 &&
+        durMs <= 700
+      ) {
+        reason = 'Hesitation filler ("like")';
+        confidence = "medium";
       } else if (prevNorm && prevNorm === norm && durMs <= 900) {
         reason = `Repeated word ("${norm} ${norm}")`;
         confidence = "medium";
-      } else if (HINGLISH_DISCOURSE_FILLERS.has(norm) && durMs >= 220) {
+      } else if (HINGLISH_DISCOURSE_FILLERS.has(norm) && durMs >= 180) {
         reason = `Filler word ("${norm}")`;
         confidence = "medium";
       }
 
       if (reason) {
-        const prevEnd = i > 0 ? words[i - 1]!.endMs : w.startMs;
-        const nextStart = i + 1 < words.length ? words[i + 1]!.startMs : w.endMs;
-        // Shrink cut window slightly inward when adjacent words are tight so we don't clip speech
-        const safeStart = w.startMs - prevEnd < 50 ? w.startMs + 25 : w.startMs;
-        const safeEnd = nextStart - w.endMs < 50 ? w.endMs - 25 : w.endMs;
-        if (safeEnd - safeStart < 90) continue;
+        // Shrink inward when touching adjacent speech; keep exact boundaries when isolated
+        const safeStart = prevGap < 45 ? w.startMs + 20 : w.startMs;
+        const safeEnd = nextGap < 45 ? w.endMs - 20 : w.endMs;
+        if (safeEnd - safeStart < 55) continue;
 
         const mapped = mapSourceRangeToCurrentTimeline(
           safeStart,
@@ -200,12 +241,12 @@ export function findFillerWordCuts(
     }
   }
 
-  // Merge cuts within 120ms and ensure cuts never eat the entire video
+  // Merge cuts within 160ms and ensure cuts never eat the entire video
   const sorted = rawCuts.sort((a, b) => a.startMs - b.startMs);
   const merged: CutCandidate[] = [];
   for (const cut of sorted) {
     const last = merged[merged.length - 1];
-    if (last && cut.startMs - last.endMs <= 120) {
+    if (last && cut.startMs - last.endMs <= 160) {
       last.endMs = Math.max(last.endMs, cut.endMs);
       last.textSnippet = [last.textSnippet, cut.textSnippet]
         .filter(Boolean)

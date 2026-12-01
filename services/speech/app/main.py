@@ -1,4 +1,5 @@
 import os
+import shutil
 import tempfile
 import threading
 from pathlib import Path
@@ -65,7 +66,7 @@ def create_app(manager: Optional[LazyWhisperManager] = None) -> FastAPI:
         }
 
     @app.post("/transcribe")
-    async def transcribe(
+    def transcribe(
         file: UploadFile = File(...),
         language: Optional[str] = Form(default=None),
         word_timestamps: bool = Form(default=False),
@@ -76,21 +77,29 @@ def create_app(manager: Optional[LazyWhisperManager] = None) -> FastAPI:
         suffix = Path(file.filename).suffix or ".wav"
         tmp_path: Optional[str] = None
         try:
-            content = await file.read()
-            if not content:
-                raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
-
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(content)
                 tmp_path = tmp.name
+                shutil.copyfileobj(file.file, tmp)
+                if tmp.tell() == 0:
+                    raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
 
             model = whisper_manager.get_model()
-            segments_iter, info = model.transcribe(
-                tmp_path,
-                language=language or None,
-                vad_filter=True,
-                word_timestamps=word_timestamps,
-            )
+            transcribe_kwargs: dict[str, Any] = {
+                "language": language or None,
+                "vad_filter": True,
+                "word_timestamps": word_timestamps,
+            }
+            if word_timestamps:
+                transcribe_kwargs["initial_prompt"] = (
+                    "Umm, uhh, um, uh, erm, er, ah, ahh, hmm, like, you know, "
+                    "basically, actually, literally. Transcribe every word verbatim "
+                    "including disfluencies, hesitations, um, and uh."
+                )
+                transcribe_kwargs["vad_parameters"] = {
+                    "min_silence_duration_ms": 250,
+                    "speech_pad_ms": 120,
+                }
+            segments_iter, info = model.transcribe(tmp_path, **transcribe_kwargs)
             segments = []
             for seg in segments_iter:
                 item: dict[str, Any] = {

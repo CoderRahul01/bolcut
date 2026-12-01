@@ -6,11 +6,11 @@ This document describes the isolated public demonstration deployment of BolCut r
 
 ## Live Demonstration URL
 
-- **Public HTTPS URL**: `https://chairman-speaker-grill-interests.trycloudflare.com`
+- **Public HTTPS URL**: `https://outstanding-knife-pda-quest.trycloudflare.com`
 - **Local Public Gateway**: `http://127.0.0.1:8090` (loopback-only; not bound on `0.0.0.0`)
 - **Tunnel Mode**: Cloudflare Quick Tunnel (`cloudflared tunnel --url http://127.0.0.1:8090 --no-autoupdate`)
 
-> **Important**: Because this uses a free Quick Tunnel (`trycloudflare.com`), the public hostname is temporary and remains active **only while this Mac is awake, online, and both the `bolcut-public` Docker stack and `cloudflared` process are running**. Restarting `cloudflared` generates a new `trycloudflare.com` URL.
+> **Important**: Because this uses a free Quick Tunnel (`trycloudflare.com`) forwarding to this MacBook Air, the Mac tunnel remains active **only while this Mac is awake, online, and both the `bolcut-public` Docker stack and `cloudflared` process are running**. If you shut down or close the laptop, deploy `deploy/Dockerfile.standalone` to a free cloud host (see **Laptop-Off 24/7 Cloud Deployment** below).
 
 ---
 
@@ -38,8 +38,12 @@ This document describes the isolated public demonstration deployment of BolCut r
   - All `/api/*`, `/health`, preview stream, and export download responses emit `Cache-Control: private, no-store, max-age=0`, `Pragma: no-cache`, and `X-Content-Type-Options: nosniff`.
 - **Sanitized Health Diagnostics**:
   - `/health` omits host filesystem paths, binary paths, and host URLs (`storage.dataDir: "isolated"`, `ffmpeg.path: null`, `ffprobe.path: null`).
-- **Paid LLM Protection**:
-  - Public deployment forces `ANTHROPIC_API_KEY: ""`, `OLLAMA_BASE_URL: ""`, `ALLOW_PUBLIC_LLM: "false"`, and deterministic keyless planning in `@bolcut/editing-engine`.
+- **Harnessed Multi-Model AI Cascade & Privacy (`OPENROUTER_API_KEY` / `ANTHROPIC_API_KEY`)**:
+  - BolCut's planner runs a **Propose -> Probe -> Repair -> Compose** loop:
+    1. When `OPENROUTER_API_KEY` is configured, it cascades across frontier models (`anthropic/claude-haiku-4.5`, `google/gemini-2.5-flash`, `openai/gpt-4o-mini`) and seamlessly falls back on HTTP `402`/`404`/`429`/`5xx` into unlimited zero-cost models (`openrouter/free`, `meta-llama/llama-3.3-70b-instruct:free`, `qwen/qwen-2.5-72b-instruct:free`, `google/gemma-3-27b-it:free`).
+    2. When `ANTHROPIC_API_KEY` is configured, it invokes `claude-haiku-4-5-20251001` (timeline-mapped word timestamps, 4096 max tokens, automatic JSON Probe + Repair turn).
+    3. Every LLM output is fused with deterministic high-confidence disfluency cuts (`findFillerWordCuts`) so verbatim `"um"`, `"uh"`, `"erm"`, and pauses are never missed even on free/smaller weights.
+  - Set `ALLOW_PUBLIC_LLM=false` to restrict the public demo strictly to the offline keyless deterministic planner + Faster Whisper.
 
 ---
 
@@ -47,14 +51,28 @@ This document describes the isolated public demonstration deployment of BolCut r
 
 | Resource | Public Demo Limit | Enforcement |
 | :--- | :--- | :--- |
-| Max video upload size | **25 MB** | Nginx `30m` headroom + Fastify multipart limit (`413`) |
-| Max video duration | **60 seconds** | FFprobe validation in `POST /api/videos` (`400 VIDEO_TOO_LONG`) |
-| Max voice command clip | **30 seconds** / **5 MB** | Auto-stop MediaRecorder in UI + `413` in `/api/speech/transcribe` |
-| Max uploads per session | **5 videos** | Per-session SQLite count check (`429 SESSION_UPLOAD_LIMIT`) |
-| Global storage quota | **500 MB** | Total `/data` directory check + automatic eviction of stale (>1h) sessions (`507`) |
+| Max video upload size | **100 MB** | Nginx `110m` headroom + Fastify multipart limit (`413`) |
+| Max video duration | **240 seconds** | FFprobe validation in `POST /api/videos` (`400 VIDEO_TOO_LONG`) |
+| Max voice command clip | **45 seconds** / **10 MB** | Auto-stop MediaRecorder in UI + `413` in `/api/speech/transcribe` |
+| Max uploads per session | **8 videos** | Per-session SQLite count check (`429 SESSION_UPLOAD_LIMIT`) |
+| Global storage quota | **1500 MB** | Total `/data` directory check + automatic eviction of stale (>1h) sessions (`507`) |
 | Concurrency | **2 renders**, **2 transcriptions** (max 1/session) | `DemoConcurrencyGuard` returning HTTP `429 DEMO_BUSY` |
 | Rate limits | **25 POST/min** per session (`80/min` global); **300 GET/min** | Sliding-window rate limiter returning `429` + `Retry-After` |
-| Bounded timeouts | **120s** edit render / **120s** video STT / **45s** voice STT | AbortController + `SIGKILL` cleanup on FFmpeg child processes |
+| Bounded timeouts | **180s** edit render / **240s** export / **120s** video STT / **45s** voice STT | AbortController + `SIGKILL` cleanup on FFmpeg child processes |
+
+---
+
+## Laptop-Off 24/7 Cloud Deployment (Zero Paid Hosting Needed)
+
+Because a local Mac + Cloudflare Tunnel stops when the MacBook powers off or sleeps, BolCut includes a self-contained single-container cloud image ([deploy/Dockerfile.standalone](../deploy/Dockerfile.standalone)) bundling Nginx + Faster Whisper + Fastify API + Next.js on `$PORT` (default `7860`):
+
+1. **Free Hugging Face Docker Space (16 GB RAM, 2 vCPU, zero credit card)**:
+   - Create a **Docker** Space on Hugging Face.
+   - Use `deploy/Dockerfile.standalone` as `Dockerfile` at the root (or point `app_port: 7860` in `README.md` frontmatter).
+   - Add optional repository secrets in Space Settings: `OPENROUTER_API_KEY` (plus `OPENROUTER_FREE_ONLY=true` or frontier+free cascade) and/or `ANTHROPIC_API_KEY`.
+   - Once built, the Space stays live 24/7 at `https://<user>-bolcut.hf.space` even with your laptop powered completely off.
+2. **Offline Harness Evaluation (`google-research/harness2` Pattern)**:
+   - Run `pnpm --filter @bolcut/editing-engine build && node scripts/harness_eval.mjs` to score disfluency recall, Hinglish intent parsing, and repair loops before swapping models or prompts.
 
 ---
 

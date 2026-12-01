@@ -232,11 +232,13 @@ export function TopBar({
                   label="Intent Planner"
                   ok={true}
                   value={
-                    health?.planner?.activeProvider === "claude"
-                      ? "Claude + Local"
-                      : health?.planner?.activeProvider === "ollama"
-                        ? "Ollama + Local"
-                        : "Keyless Local"
+                    health?.planner?.activeProvider === "openrouter"
+                      ? "OpenRouter Cascade + Local"
+                      : health?.planner?.activeProvider === "claude"
+                        ? "Claude + Local"
+                        : health?.planner?.activeProvider === "ollama"
+                          ? "Ollama + Local"
+                          : "Keyless Local"
                   }
                 />
                 {health?.publicDemo?.enabled && (

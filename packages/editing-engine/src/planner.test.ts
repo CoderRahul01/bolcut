@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { VideoMetadata, VideoTranscript } from "@bolcut/shared";
-import { planEditCommandDeterministically } from "./index.js";
+import {
+  getPlannerMode,
+  planEditCommand,
+  planEditCommandDeterministically,
+} from "./index.js";
+import { findFillerWordCuts } from "./transcript-analyzer.js";
 
 const SAMPLE_META: VideoMetadata = {
   durationSec: 30,
@@ -15,6 +20,22 @@ const SAMPLE_META: VideoMetadata = {
   formatName: "mp4",
   sizeBytes: 100000,
 };
+
+test("detects elongated fillers at transcript boundaries without shaving isolated words", () => {
+  const transcript: VideoTranscript = {
+    videoId: "00000000-0000-0000-0000-000000000001", status: "completed",
+    language: "en", durationSec: 30, fullText: "Ummmm hello uhhhh",
+    segments: [
+      { start: 0, end: 0.4, text: "Ummmm", words: [{ word: "Ummmm", startMs: 0, endMs: 400 }] },
+      { start: 0.6, end: 1.6, text: "hello uhhhh", words: [
+        { word: "hello", startMs: 600, endMs: 1000 },
+        { word: "uhhhh", startMs: 1200, endMs: 1600 },
+      ] },
+    ], error: null, createdAt: "", updatedAt: "",
+  };
+  const cuts = findFillerWordCuts(transcript, SAMPLE_META);
+  assert.deepEqual(cuts.map(({ startMs, endMs }) => [startMs, endMs]), [[0, 400], [1200, 1600]]);
+});
 
 test("plans English, Hindi, and Hinglish commands into typed operations", () => {
   const cases: Array<{ cmd: string; expectedType: string; check?: (op: Record<string, unknown>) => void }> = [
@@ -284,4 +305,134 @@ test("extracts actionable operations from long conversational intro prompts and 
   assert.ok(silencesPlan.operations.some((o) => o.type === "reduce_noise"));
   assert.ok(silencesPlan.operations.some((o) => o.type === "normalize_audio"));
   assert.ok(silencesPlan.operations.some((o) => o.type === "cut_segment"));
+
+  // Whisper misrecognition ("pillar words") & comma split ("Remove first, two seconds")
+  const pillarPlan = planEditCommandDeterministically(
+    "Remove first, two seconds and remove unnecessary pauses and pillar words without removing the important content.",
+    {
+      metadata: longMeta,
+      transcript: fakeTranscript,
+      estimatedSilenceSavingsSec: 12,
+    },
+  );
+  assert.equal(pillarPlan.status, "proposal");
+  assert.equal(pillarPlan.clarification, undefined);
+  assert.ok(pillarPlan.operations.some((o) => o.type === "trim_start" && o.durationMs === 2000));
+  assert.ok(pillarPlan.operations.some((o) => o.type === "remove_silence"));
+  assert.ok(pillarPlan.operations.some((o) => o.type === "cut_segment"));
+});
+
+test("OpenRouter Harness cascades past 402/429 into free tier, repairs invalid JSON, and composes high-confidence filler cuts", async () => {
+  const prevEnv = {
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    OPENROUTER_MODELS: process.env.OPENROUTER_MODELS,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    PUBLIC_DEMO_MODE: process.env.PUBLIC_DEMO_MODE,
+  };
+  const prevFetch = globalThis.fetch;
+
+  const calls: Array<{ model: string; turnCount: number }> = [];
+  process.env.OPENROUTER_API_KEY = "or-test-key";
+  process.env.OPENROUTER_MODELS =
+    "anthropic/claude-haiku-4.5,meta-llama/llama-3.3-70b-instruct:free";
+  delete process.env.ANTHROPIC_API_KEY;
+  delete process.env.PUBLIC_DEMO_MODE;
+
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      model: string;
+      messages: Array<{ role: string; content: string }>;
+    };
+    calls.push({ model: body.model, turnCount: body.messages.length });
+
+    // Model 1 returns HTTP 402 (credits empty) -> must cascade seamlessly to free model
+    if (body.model === "anthropic/claude-haiku-4.5") {
+      return new Response(JSON.stringify({ error: "insufficient credits" }), {
+        status: 402,
+        headers: { "content-type": "application/json" },
+      });
+    }
+
+    // Free model Attempt 1 returns malformed truncated JSON -> triggers Probe diagnostic + Repair turn
+    if (body.messages.length === 2) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "{\"status\":\"proposal\",\"operations\":[" } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    // Free model Repair turn emits valid JSON covering only one filler (Uh),
+    // leaving deterministic Compose step to merge the missed high-confidence "Um" cut
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                status: "proposal",
+                operations: [
+                  { type: "cut_segment", startMs: 7000, endMs: 7400 },
+                  { type: "remove_silence", silenceThresholdDb: -35, minSilenceMs: 450, paddingMs: 100 },
+                ],
+                explanation: "Trim filler words and pauses cleanly.",
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const mode = getPlannerMode();
+    assert.equal(mode.activeProvider, "openrouter");
+    assert.equal(mode.openrouterConfigured, true);
+
+    const transcript: VideoTranscript = {
+      videoId: "00000000-0000-0000-0000-000000000002",
+      status: "completed",
+      language: "en",
+      durationSec: 20,
+      fullText: "Um welcome today uh let us build.",
+      segments: [
+        {
+          start: 0,
+          end: 10,
+          text: "Um welcome today uh let us build.",
+          words: [
+            { word: "Um", startMs: 5000, endMs: 5450 },
+            { word: "welcome", startMs: 5700, endMs: 6200 },
+            { word: "today", startMs: 6300, endMs: 6700 },
+            { word: "uh", startMs: 7000, endMs: 7400 },
+            { word: "build", startMs: 7600, endMs: 8100 },
+          ],
+        },
+      ],
+      error: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const plan = await planEditCommand(
+      "Cut out filler words and pauses cleanly.",
+      { metadata: { ...SAMPLE_META, durationSec: 20 }, transcript },
+    );
+    assert.equal(plan.provider, "openrouter");
+    assert.equal(plan.modelUsed, "meta-llama/llama-3.3-70b-instruct:free");
+    assert.equal(plan.status, "proposal");
+    // Both model cut (7000-7400) AND Compose-merged high-confidence cut (5000-5450) exist!
+    assert.ok(plan.operations.some((o) => o.type === "cut_segment" && o.startMs === 5000));
+    assert.ok(plan.operations.some((o) => o.type === "cut_segment" && o.startMs === 7000));
+    assert.ok(plan.operations.some((o) => o.type === "remove_silence"));
+    assert.equal(calls.length, 3);
+  } finally {
+    globalThis.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });
