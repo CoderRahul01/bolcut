@@ -3,9 +3,10 @@ set -eu
 
 LISTEN_PORT="${PORT:-7860}"
 
-# Substitute only ${PORT} while keeping nginx variables ($http_host, etc.) intact
-sed "s/\${PORT}/${LISTEN_PORT}/g" /etc/nginx/conf.d/default.conf > /tmp/bolcut-nginx.conf
-mv /tmp/bolcut-nginx.conf /etc/nginx/conf.d/default.conf
+mkdir -p /data/db /data/originals /data/previews /data/exports /data/tmp /models \
+  /tmp/nginx-client-body /tmp/nginx-proxy /tmp/nginx-fastcgi /tmp/nginx-uwsgi /tmp/nginx-scgi
+
+sed "s/\${PORT}/${LISTEN_PORT}/g" /app/deploy/nginx-standalone.conf.template > /tmp/nginx-standalone.conf
 
 uvicorn app.main:app --app-dir /app/services/speech --host 127.0.0.1 --port 8000 &
 SPEECH_PID=$!
@@ -21,4 +22,4 @@ cleanup() {
 }
 trap cleanup INT TERM
 
-nginx -g "daemon off;"
+nginx -c /tmp/nginx-standalone.conf -g "daemon off;"
