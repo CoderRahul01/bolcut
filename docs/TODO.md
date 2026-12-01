@@ -44,7 +44,7 @@
 - [x] **4.7** Fix transcript-to-plan React cancellation race, decouple `Planning`/`Transcribing`/`Rendering` UI states, add real `-progress pipe:1` progress + job cancellation, optimize single-pass 480p `ultrafast` preview + `-vn` silence analysis, and implement full-res original-source MP4 export replay (verified on 239.6s 720p video)
 - [x] **4.8** Add isolated public demo deployment (`docker-compose.public.yml`, `deploy/public-nginx.conf`, `PUBLIC_DEMO_MODE` signed session cookies, ownership checks, upload/duration/recording/concurrency/rate/storage guards, sanitized `/health`, `no-store` caching, and `docs/DEPLOYMENT.md`) verified over Cloudflare Quick Tunnel
 
-- [x] **4.9** Add timeline-mapped transcript word alignment, verbatim disfluency Faster Whisper prompting (`initial_prompt`), Anthropic `claude-haiku-4-5-20251001` 4096-token Harness loop, OpenRouter frontier + `:free` auto-failover cascade (`PLANNER_PRIORITY`), `scripts/harness_eval.mjs` (`4/4` pass), and single-container cloud image (`deploy/Dockerfile.standalone`), verified end-to-end over public HTTPS Cloudflare Quick Tunnel (`https://outstanding-knife-pda-quest.trycloudflare.com`).
+- [x] **4.9** Add timeline-mapped transcript word alignment, verbatim disfluency Faster Whisper prompting (`initial_prompt`), Anthropic `claude-haiku-4-5-20251001` 4096-token Harness loop, OpenRouter frontier + `:free` auto-failover cascade (`PLANNER_PRIORITY`), `scripts/harness_eval.mjs` (`4/4` pass), and single-container cloud image (`deploy/Dockerfile.standalone`), verified end-to-end over public HTTPS Cloudflare Quick Tunnel (`https://condo-exec-scsi-starter.trycloudflare.com`).
 
 ### Manual Browser & Microphone Acceptance Checklist (Run Before Submission)
 
