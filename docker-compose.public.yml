@@ -39,7 +39,8 @@ services:
       API_PORT: 4000
       API_HOST: 0.0.0.0
       PUBLIC_DEMO_MODE: "true"
-      ALLOW_PUBLIC_LLM: ${ALLOW_PUBLIC_LLM:-true}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      ALLOW_PUBLIC_LLM: ${ALLOW_PUBLIC_LLM:-false}
       CORS_ORIGIN: same-origin
       DATA_DIR: /data
       MAX_UPLOAD_MB: 100

@@ -12,6 +12,7 @@
     "dev:web": "pnpm --filter @bolcut/web dev"
   },
   "devDependencies": {
+    "playwright-core": "1.65.2",
     "typescript": "^5.8.2"
   }
 }

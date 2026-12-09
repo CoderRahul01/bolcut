@@ -74,11 +74,13 @@ export function mapOutputToSourceMs(
   outputMs: number,
 ): number | null {
   for (const seg of timelineMap) {
-    if (outputMs >= seg.outputStartMs && outputMs <= seg.outputEndMs) {
+    if (outputMs >= seg.outputStartMs && outputMs < seg.outputEndMs) {
       return seg.sourceStartMs + (outputMs - seg.outputStartMs);
     }
   }
-  return null;
+  // Only the final endpoint belongs to the end of the preceding segment.
+  const last = timelineMap.at(-1);
+  return last && outputMs === last.outputEndMs ? last.sourceEndMs : null;
 }
 
 /**

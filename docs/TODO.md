@@ -56,3 +56,63 @@
 - [ ] Test an ambiguous command (`"Zoom in."`) and verify `Clarification required` preserves the active revision.
 - [ ] Test `9:16` Reel conversion, **Undo**, and **Export MP4** → **Download MP4** playback locally.
 - [ ] Record ≤ 3-minute YouTube demo following `docs/DEMO.md` and populate links in `docs/SUBMISSION.md`.
+
+## Finale product and design direction
+
+- [ ] Review and agree the proposed voice-first studio and product flow in `docs/FINALE_PRODUCT_DESIGN.md`, including actual reference artwork and supplied videos.
+- [ ] Audit the current editor in a real browser and record responsive, accessibility, and first-use findings.
+- [ ] Implement and verify the agreed P0 flow and visual changes without weakening the deterministic editing or zero-secret guarantees.
+- [ ] Rehearse the real voice-to-export finale demo and verify fallback paths in the presentation environment.
+- [x] Add a local video library and responsive studio layout; verify web typecheck, production build, and real FFprobe-backed upload.
+- [ ] Verify the new home-to-editor journey, keyboard interaction, and desktop/mobile layouts in an interactive browser; verify microphone and full voice-to-export flow with the speech service running.
+- [ ] Design and implement authenticated accounts and cross-device project ownership before presenting a working login or promising durable cloud storage.
+- [x] Build the cinematic studio home with generated artwork, real media cards, upload/navigation, and a restyled editor stage; verify web typecheck and production build.
+- [ ] Verify the cinematic home and editor interactions at desktop and mobile sizes in an interactive browser, including thumbnails and keyboard focus.
+- [x] Inspect the home and editor at 1440×900 and the home at 375 px in an isolated Brave browser; verify opening a video, choosing an edit suggestion, returning home, and no page errors in that journey.
+- [ ] Complete keyboard, accessibility, intermediate viewport, microphone, and full edit-to-export browser acceptance checks.
+- [x] Refine editor navigation, assistant suggestions and mobile header; verify 1440 px and 375 px browser navigation, suggestion focus, no horizontal overflow, and web typecheck.
+- [x] Refine context-aware edit suggestions, aspect-ratio labels, and timeline keyboard behavior; verify short-clip suggestions, aspect-ratio state, keyboard seeking, and web typecheck in the local browser.
+- [ ] Verify audio-free suggestion behavior with a real audio-free clip and complete the full microphone-to-export acceptance flow.
+- [x] Add drag-and-drop feedback to the studio upload area; verify drag feedback, invalid-media error recovery, and web typecheck in a local browser.
+- [x] Preserve gaps between separate transcript-derived filler and topic cut proposals; verify with regression tests and the editing-engine suite.
+- [ ] Test multilingual filler and pause proposals against real English, Hindi, and Hinglish recordings, including adjacent speech, before relying on them in the finale.
+- [x] Start the current Docker stack and verify a Hinglish trim and undo in the local browser; inspect a real cut proposal, seek to it and keep it.
+- [x] Verify in the local browser that excluding a proposed cut clears the stale summary and estimate and warns that separate pause removal may still affect the area.
+- [ ] Verify modified proposals with multiple cuts, previous revisions, and render/export outcomes.
+- [x] Diagnose the first 30 seconds of the founder recording using the local speech service and compare it with the existing transcript and FFmpeg silence detection; document limitations in `docs/SPEECH_DIAGNOSIS.md`.
+- [x] Resolve natural-language pause removal to explicit reviewable cuts, guard recognized speech and reject cuts that discard very short kept segments; verify engine and API regression tests and a real FFmpeg render.
+- [x] Verify the local audio tool presents detected pauses and allows exclusion without rendering in the browser.
+- [ ] Complete interactive verification with fresh transcription, undo and export using the founder's actual media.
+- [x] Reject direct API `remove_silence` operations, reject stale reviewed plans, and preserve short approved cuts; verify API and FFmpeg regressions and the full build, typecheck, and test suites.
+- [x] Add explicit project-level consent and revocation for server-configured Claude, pin requests to Anthropic, and require review of external suggestions; verify no call before consent or after revocation, separate-project defaults, proposal accuracy, public-session isolation and the local browser panel with mocked provider responses.
+- [x] Add project-consented OpenRouter free router and Nemotron 3 Ultra free choices, enforce zero price ceilings and no paid-model fallback, and verify provider isolation and rate-limit fallback with mocked responses.
+- [x] Add a manual external AI JSON plan import with revision validation and review of all operations; verify validation and session isolation in API tests and review, render and undo on a local test clip in the browser.
+- [ ] Add direct authenticated CLI/MCP and other provider connections with destination-specific consent and permission controls; test against real providers only with project consent.
+- [ ] Complete the full reference-video visual and timing analysis and benchmark multilingual hesitation detection on annotated recordings.
+- [x] Add editable SRT caption export aligned to the current revision; verify removed-word and retiming tests, the full build/typecheck/test suites, and a browser download from an edited project.
+- [x] Add project-persistent on-screen caption word correction, mapped to source words across edits; verify correction, reopen and SRT download in the browser, render/undo persistence, transcript identity validation, isolation and automated tests.
+- [x] Add optional burned-in caption export using the current timeline and saved corrections; verify FFmpeg frame changes, original preservation, API error handling, a local Docker export and the browser export flow. Install Noto fonts for multilingual rendering.
+- [ ] Add selectable caption styles; validate caption timing and transcription quality on annotated multilingual footage, and evaluate optional contextual correction suggestions with explicit consent.
+- [x] Protect against stale MP4 downloads after caption changes, require finishing an open caption edit before export, preserve keyboard focus, and refine phone layout; verify API regressions, full build/typecheck/tests and browser interaction at desktop and 375 px.
+- [x] Review supplied VEED onboarding/workspace images and use task-first AI connection/import navigation; verify the AI drawer and mobile layout locally. See `docs/VEED_REFERENCE_NOTES.md`.
+- [x] Add Tight, Balanced, and More space pause-pacing choices to voice planning; verify different detected cuts on generated audio, speech protection, deferred planning, validation, build, typecheck, and the desktop selector.
+- [ ] Benchmark pacing choices on annotated real multilingual recordings and validate audible joins with a human editor.
+- [ ] Design independent audio/video tracks before implementing reviewable J-cuts and L-cuts; validate audio overlap, sync and export.
+- [ ] Add consent-aware reference-video analysis for pacing and structure; evaluate against a fully reviewed reference rather than assuming transcript or sparse frames capture its style.
+- [x] Add short audio fades at hard-cut joins without overlapping clips; verify decoded audio around the join, timeline duration, source ranges, the editing-engine regression suite, and typecheck.
+- [ ] Have an editor audition join quality on real multilingual speech, including breathy and low-volume word boundaries; validate and correct the previously observed timeline-to-render drift.
+- [x] Correct exact cut-boundary source/output mapping and verify incoming-shot and final-endpoint regressions.
+- [ ] Benchmark Azure Speech verbatim word timing and Hinglish recognition on project-consented, human-annotated footage; see `docs/AZURE_SPEECH_EVALUATION.md`.
+- [x] Improve cut-review hierarchy and labels, keep the selected list position when excluding a cut, and verify jump/keep/discard against a review-only plan in the local browser.
+- [ ] Test cut-review layout and keyboard navigation at desktop and narrow phone sizes; improve returning to the preview after jumping to a cut on stacked layouts.
+- [x] Fix desktop library anchor scrolling the app out of view; keep sidebar navigation visible and remove narrow-screen horizontal overflow. Verify library/studio links at desktop and phone widths in a browser and rebuild the Docker web app.
+- [x] Exercise the 94.9-second founder recording in an isolated local project: transcribe, review pause proposals, render, export 1080p with captions, decode the export, and verify the source hash. Detect and warn about retained sections under 300 ms; verify API tests and browser warning updates on exclusion.
+- [ ] Human-audition every join in the founder recording and correct transcript errors before considering any export finished. Investigate the ~31 ms single-pass timeline duration difference and benchmark longer edits and multilingual speech.
+- [x] Verify the combined pause-and-filler planner proposes the founder recording's recognized “uh” near source 21.61–22.29s; mark low-confidence vocal tokens and context-dependent Hindi/English words as uncertain, and surface that in cut review.
+- [ ] Validate and refine filler boundaries using independently annotated speech and playback: a local before/after experiment still produced an “uh” transcription at the join, while a wider trial caused missing transcription. Do not infer an audible fix from ASR alone.
+
+- [x] Prepare a local speech-cleanup draft when a transcribed clip opens, with uncertain cuts unchecked and contextual playback before approval.
+  Test plan: Open the 94.9-second recording, check automatic suggestions at balanced pacing, compare initial selections against confidence, toggle an uncertain cut, play the LinkedIn hesitation in context and discard. Verified in Brave with 26 suggestions and zero edit or export requests.
+- [x] Render a before-approval join audition using the hard-cut filters. On the founder recording the local browser decoded the 3-second audition at 375, 390, 768, 1024 and 1440 px. Escape returned to review and no edit or export request was made.
+- [x] Verify an isolated captioned founder export with the combined speech planner and selected high-confidence cuts. The source hash was preserved.
+- [ ] Verify Azure subscription sign-in, publicly reachable HTTPS, restored backups, sustained concurrent uploads and long-video workloads before general availability.

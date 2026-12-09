@@ -43,12 +43,11 @@ This document describes the isolated public demonstration deployment of BolCut r
   - All `/api/*`, `/health`, preview stream, and export download responses emit `Cache-Control: private, no-store, max-age=0`, `Pragma: no-cache`, and `X-Content-Type-Options: nosniff`.
 - **Sanitized Health Diagnostics**:
   - `/health` omits host filesystem paths, binary paths, and host URLs (`storage.dataDir: "isolated"`, `ffmpeg.path: null`, `ffprobe.path: null`).
-- **Harnessed Multi-Model AI Cascade & Privacy (`OPENROUTER_API_KEY` / `ANTHROPIC_API_KEY`)**:
-  - BolCut's planner runs a **Propose -> Probe -> Repair -> Compose** loop:
-    1. When `OPENROUTER_API_KEY` is configured, it cascades across frontier models (`anthropic/claude-haiku-4.5`, `google/gemini-2.5-flash`, `openai/gpt-4o-mini`) and seamlessly falls back on HTTP `402`/`404`/`429`/`5xx` into unlimited zero-cost models (`openrouter/free`, `meta-llama/llama-3.3-70b-instruct:free`, `qwen/qwen-2.5-72b-instruct:free`, `google/gemma-3-27b-it:free`).
-    2. When `ANTHROPIC_API_KEY` is configured, it invokes `claude-haiku-4-5-20251001` (timeline-mapped word timestamps, 4096 max tokens, automatic JSON Probe + Repair turn).
-    3. Every LLM output is fused with deterministic high-confidence disfluency cuts (`findFillerWordCuts`) so verbatim `"um"`, `"uh"`, `"erm"`, and pauses are never missed even on free/smaller weights.
-  - Set `ALLOW_PUBLIC_LLM=false` to restrict the public demo strictly to the offline keyless deterministic planner + Faster Whisper.
+- **AI planning and project consent**:
+  - Project commands use the local deterministic planner by default. A server operator can configure `ANTHROPIC_API_KEY` and optionally `ANTHROPIC_MODEL`, or `OPENROUTER_API_KEY`. The creator must explicitly choose and consent to a destination in the AI panel for each project.
+  - Eligible requests send the instruction, recent commands, video metadata and transcript excerpts to Anthropic or OpenRouter and its selected model provider. Video and audio files are not sent to the planner. Responses are validated and presented for review. Disconnecting returns the project to local planning; a request already sent cannot be recalled.
+  - OpenRouter choices are pinned to `openrouter/free` or `nvidia/nemotron-3-ultra-550b-a55b:free`, with zero prompt/completion/request/image price ceilings and no fallback to paid models or another provider. Free endpoints can be rate limited or unavailable and have their own data policies. Claude API use may incur charges. The configured speech service is separate and receives audio when transcription is requested.
+  - Public demo mode disables cloud planning unless the operator explicitly sets `ALLOW_PUBLIC_LLM=true`. [External AI plans](./EXTERNAL_AI_PLANS.md) can also be pasted for review without enabling a provider; this is not an MCP or CLI integration.
 
 ---
 
@@ -132,3 +131,13 @@ Judges cloning the repository run the full local edition with no `.env` file and
 ```bash
 docker compose up --build
 ```
+
+## Azure sponsorship deployment
+
+From the repository root, sign in with Azure CLI, select the sponsorship subscription and set `AZURE_SUBSCRIPTION_ID` to its ID. Run `deploy/azure/provision.sh` from the pushed release commit. The script provisions a single Ubuntu VM, an OS disk and a public IP. These resources incur ongoing charges. The default region is Central India and the VM size is Standard_B2ms. Override with `AZURE_LOCATION` and `AZURE_VM_SIZE` for regional availability. The generated HTTPS hostname is separate from the existing demo domain.
+
+The VM runs the isolated public Compose stack, generates a session signing secret on disk, and keeps media and model files on the VM volume across container restarts. Cloud planners start disabled. Project storage uses the public demo retention policy. Treat the VM as a single-host deployment until backup restoration and host replacement have been rehearsed.
+
+### Test plan
+
+Check the printed HTTPS health response, open a fresh browser session, upload a short clip, preview a join, approve, export and download. Verify a second browser session cannot list the first upload. Verify reopening the first session after an API restart. Before accepting customer projects, restore the volume from backup onto a replacement host and repeat the export.

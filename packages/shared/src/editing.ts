@@ -239,6 +239,7 @@ export const CutCandidateSchema = z.object({
 export type CutCandidate = z.infer<typeof CutCandidateSchema>;
 
 export const PlannerProviderSchema = z.enum([
+  "external",
   "deterministic",
   "claude",
   "openrouter",
@@ -248,6 +249,7 @@ export const PlannerProviderSchema = z.enum([
 export type PlannerProvider = z.infer<typeof PlannerProviderSchema>;
 
 export const CommandPlanResultSchema = z.object({
+  baseRevisionNumber: z.number().int().nonnegative().optional(),
   status: z.enum(["planned", "proposal", "clarification_needed"]),
   operations: z.array(EditOperationSchema),
   explanation: z.string(),

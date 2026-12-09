@@ -30,3 +30,19 @@ test("sanitizeFilename strips path traversal and unsafe characters", () => {
   assert.equal(sanitizeFilename("my clip (final)!.mp4"), "my_clip__final__.mp4");
   assert.equal(getFileExtension("VIDEO.MP4"), ".mp4");
 });
+
+test("cut review keeps uncertain speech unless selected and respects deselected high-confidence cuts", async () => {
+  const { selectedReviewOperations } = await import("./cut-review.js");
+  const cuts = [{ startMs: 100, endMs: 350 }, { startMs: 900, endMs: 1200 }];
+  const operations = cuts.map((cut) => ({ type: "cut_segment" as const, ...cut }));
+  const plan = {
+    status: "proposal" as const, provider: "deterministic" as const, explanation: "Review cuts",
+    operations, proposedCuts: [
+      { ...cuts[0], confidence: "high" as const, reason: "uh" },
+      { ...cuts[1], confidence: "medium" as const, reason: "like" },
+    ],
+  };
+  assert.deepEqual(selectedReviewOperations(plan), [operations[0]]);
+  assert.deepEqual(selectedReviewOperations(plan, { "100-350": false, "900-1200": true }), [operations[1]]);
+  assert.deepEqual(selectedReviewOperations(plan, { "100-350": false }), []);
+});

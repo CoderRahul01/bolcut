@@ -1,6 +1,7 @@
 "use client";
 
-import type { AspectRatio, VideoMetadata } from "@bolcut/shared";
+import type { AspectRatio, CaptionCorrection, CaptionCue, VideoMetadata } from "@bolcut/shared";
+import { CaptionOverlay } from "./CaptionOverlay";
 import {
   AlertCircle,
   Film,
@@ -9,6 +10,7 @@ import {
   Pause,
   Play,
   Upload,
+  Sparkles,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -32,6 +34,9 @@ interface VideoPreviewProps {
   onPlayStateChange: (playing: boolean) => void;
   onSelectAspectRatio: (ratio: AspectRatio) => void;
   onUploadFile: (file: File) => void;
+  captionCues: CaptionCue[];
+  onSaveCaption: (correction: CaptionCorrection) => Promise<void>;
+  onCaptionEditingChange: (editing: boolean) => void;
 }
 
 export function VideoPreview({
@@ -51,6 +56,9 @@ export function VideoPreview({
   onPlayStateChange,
   onSelectAspectRatio,
   onUploadFile,
+  captionCues,
+  onSaveCaption,
+  onCaptionEditingChange,
 }: VideoPreviewProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [volume, setVolume] = useState(1);
@@ -87,7 +95,7 @@ export function VideoPreview({
   }
 
   function handleFullscreen() {
-    const el = videoRef.current ?? stageRef.current;
+    const el = stageRef.current ?? videoRef.current;
     if (!el) return;
     if (document.fullscreenElement) {
       void document.exitFullscreen();
@@ -98,56 +106,30 @@ export function VideoPreview({
 
   if (!mediaSrc || !metadata) {
     return (
-      <div className="flex flex-1 items-center justify-center bg-[#F8F9FC] p-6">
-        <label
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragActive(true);
-          }}
-          onDragLeave={() => setDragActive(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragActive(false);
-            const file = e.dataTransfer.files?.[0];
-            if (file) onUploadFile(file);
-          }}
-          className={`flex w-full max-w-md cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed bg-white px-8 py-12 text-center shadow-sm transition ${
-            dragActive
-              ? "border-[#7058C7] bg-[#EEE9FA]/40"
-              : "border-[#D5D3DF] hover:border-[#7058C7]"
-          }`}
-        >
-          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-[#EEE9FA] text-[#7058C7]">
-            {isUploading ? (
-              <Loader2 className="h-6 w-6 animate-spin" />
-            ) : (
-              <Film className="h-6 w-6" />
-            )}
+      <div className="studio-empty flex min-h-0 flex-1 items-center justify-center overflow-auto p-6">
+        <div className="w-full max-w-2xl text-center">
+          <div className="mb-5 inline-flex items-center gap-2 rounded-full border border-[#ddd5ee] bg-white/70 px-3 py-1.5 text-xs font-semibold text-[#6952aa]">
+            <Sparkles className="h-3.5 w-3.5" /> YOUR CREATIVE SPACE
           </div>
-          <h2 className="text-sm font-semibold text-[#24232B]">
-            {isUploading
-              ? "Uploading & inspecting media…"
-              : "Upload a video to start editing"}
-          </h2>
-          <p className="mt-1.5 text-xs text-[#777582]">
-            Drag and drop an MP4, MOV, WebM, or MKV file here, or click to browse.
-          </p>
-          <span className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#7058C7] px-4 py-2 text-xs font-semibold text-white">
-            <Upload className="h-3.5 w-3.5" />
-            Choose Video
-          </span>
-          <input
-            type="file"
-            accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv,.m4v"
-            className="hidden"
-            disabled={isUploading}
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              e.target.value = "";
-              if (file) onUploadFile(file);
-            }}
-          />
-        </label>
+          <h1 className="text-3xl font-semibold tracking-[-0.045em] text-[#252135] sm:text-4xl">A better edit starts here.</h1>
+          <p className="mx-auto mt-3 max-w-md text-sm leading-6 text-[#706c7d]">Bring your video. Tell BolCut what you have in mind. Make something worth sharing.</p>
+          <label
+            onDragOver={(e) => { e.preventDefault(); setDragActive(true); }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={(e) => { e.preventDefault(); setDragActive(false); const file = e.dataTransfer.files?.[0]; if (file) onUploadFile(file); }}
+            className={`upload-stage group mx-auto mt-8 flex w-full max-w-lg cursor-pointer flex-col items-center rounded-[24px] border border-dashed px-8 py-10 text-center ${dragActive ? "border-[#7058C7]" : "border-[#c9c0dd]"}`}
+          >
+            <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#eae3f8] text-[#7058C7]">
+              {isUploading ? <Loader2 className="h-6 w-6 animate-spin" /> : <Film className="h-6 w-6" />}
+            </div>
+            <h2 className="text-base font-semibold text-[#252135]">{isUploading ? "Uploading and inspecting your video…" : "Drop your video here"}</h2>
+            <p className="mt-2 text-sm text-[#777183]">or browse your files to get started</p>
+            <span className="mt-5 inline-flex items-center gap-2 rounded-xl bg-[#7058C7] px-5 py-3 text-sm font-semibold text-white"><Upload className="h-4 w-4" /> Choose a video</span>
+            <span className="mt-5 text-xs text-[#777183]">MP4, MOV, WebM, MKV or M4V</span>
+            <input type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv,.m4v" className="sr-only" disabled={isUploading} onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; if (file) onUploadFile(file); }} />
+          </label>
+          <p className="mt-6 text-xs text-[#777183]">YOUR VIDEO · YOUR WORDS · YOUR STORY</p>
+        </div>
       </div>
     );
   }
@@ -157,7 +139,7 @@ export function VideoPreview({
   return (
     <div
       ref={stageRef}
-      className="relative flex flex-1 flex-col items-center justify-center overflow-hidden bg-[#F8F9FC] px-6 py-4"
+      className="studio-stage relative flex flex-1 flex-col items-center justify-center overflow-hidden px-6 py-4"
     >
       {/* Status / Error overlay pill */}
       {isRendering && (
@@ -189,6 +171,7 @@ export function VideoPreview({
 
       {/* Video Player Canvas */}
       <div className="flex min-h-0 w-full flex-1 items-center justify-center">
+        <div className="relative flex max-h-full max-w-full items-center justify-center">
         <video
           ref={videoRef}
           key={mediaSrc}
@@ -206,10 +189,12 @@ export function VideoPreview({
           }
           className="max-h-full max-w-full cursor-pointer rounded-xl border border-[#E5E4EB] bg-[#16151B] object-contain shadow-sm"
         />
+        <CaptionOverlay cue={captionCues.find((cue) => currentTimeSec * 1000 >= cue.start && currentTimeSec * 1000 < cue.end)} disabled={isRendering || isLoadingProject} onPause={() => videoRef.current?.pause()} onSave={onSaveCaption} onEditingChange={onCaptionEditingChange} />
+        </div>
       </div>
 
       {/* Floating Pill Control Bar (VEED-inspired) */}
-      <div className="mt-3 flex shrink-0 flex-wrap items-center justify-center gap-2 rounded-xl border border-[#E5E4EB] bg-white px-3 py-1.5 shadow-sm">
+      <div className="preview-controls mt-3 flex shrink-0 flex-wrap items-center justify-center gap-2 rounded-xl border border-[#E5E4EB] bg-white px-3 py-1.5 shadow-sm">
         <button
           type="button"
           onClick={onTogglePlay}
@@ -237,6 +222,9 @@ export function VideoPreview({
               key={preset}
               type="button"
               disabled={isRendering}
+              aria-pressed={ratio === preset}
+              aria-label={`${preset} aspect ratio${ratio === preset ? ", current" : ", apply crop"}`}
+              title={ratio === preset ? `Current aspect ratio: ${preset}` : `Apply ${preset} crop`}
               onClick={() => onSelectAspectRatio(preset)}
               className={`rounded-md px-2 py-1 text-[11px] font-medium transition disabled:opacity-45 ${
                 ratio === preset

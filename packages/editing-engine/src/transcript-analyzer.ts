@@ -44,11 +44,12 @@ export function mapSourceMsToOutputMs(
   sourceMs: number,
 ): number | null {
   for (const seg of timelineMap) {
-    if (sourceMs >= seg.sourceStartMs && sourceMs <= seg.sourceEndMs) {
+    if (sourceMs >= seg.sourceStartMs && sourceMs < seg.sourceEndMs) {
       return seg.outputStartMs + (sourceMs - seg.sourceStartMs);
     }
   }
-  return null;
+  const last = timelineMap.at(-1);
+  return last && sourceMs === last.sourceEndMs ? last.outputEndMs : null;
 }
 
 export function mapSourceRangeToCurrentTimeline(
@@ -96,15 +97,15 @@ const SINGLE_FILLER_WORDS = new Set([
   "hm",
   "hmm",
   "hmmm",
-  "matlab",
   "अं",
   "उम",
   "उह",
   "हम्",
-  "मतलब",
 ]);
 
 const HINGLISH_DISCOURSE_FILLERS = new Set([
+  "matlab",
+  "मतलब",
   "basically",
   "actually",
   "literally",
@@ -166,7 +167,8 @@ export function findFillerWordCuts(
 
       if (SINGLE_FILLER_WORDS.has(norm) || /^(?:u+m+|u+h+|e+r+m?|a+h+|h+m+)$/.test(norm)) {
         reason = `Spoken filler ("${norm}")`;
-        confidence = "high";
+        // Whisper's token confidence is evidence, not a guarantee that this is a filler.
+        confidence = w.probability !== undefined && w.probability < 0.75 ? "medium" : "high";
       } else if (
         nextNorm &&
         TWO_WORD_FILLER_PHRASES.has(`${norm} ${nextNorm}`) &&
@@ -212,7 +214,7 @@ export function findFillerWordCuts(
         reason = `Repeated word ("${norm} ${norm}")`;
         confidence = "medium";
       } else if (HINGLISH_DISCOURSE_FILLERS.has(norm) && durMs >= 180) {
-        reason = `Filler word ("${norm}")`;
+        reason = `Possible discourse filler ("${norm}"); may carry meaning`;
         confidence = "medium";
       }
 
@@ -241,12 +243,12 @@ export function findFillerWordCuts(
     }
   }
 
-  // Merge cuts within 160ms and ensure cuts never eat the entire video
+  // Merge only overlapping cuts: even a short gap can contain meaningful speech.
   const sorted = rawCuts.sort((a, b) => a.startMs - b.startMs);
   const merged: CutCandidate[] = [];
   for (const cut of sorted) {
     const last = merged[merged.length - 1];
-    if (last && cut.startMs - last.endMs <= 160) {
+    if (last && cut.startMs <= last.endMs) {
       last.endMs = Math.max(last.endMs, cut.endMs);
       last.textSnippet = [last.textSnippet, cut.textSnippet]
         .filter(Boolean)
@@ -376,11 +378,11 @@ export function findTopicCutCandidates(
     }
   }
 
-  // Merge adjacent matched segments (e.g. two back-to-back intro sentences)
+  // Keep gaps intact: unmatched transcript segments may contain wanted speech.
   const merged: CutCandidate[] = [];
   for (const c of candidates.sort((a, b) => a.startMs - b.startMs)) {
     const last = merged[merged.length - 1];
-    if (last && c.startMs - last.endMs <= 800) {
+    if (last && c.startMs <= last.endMs) {
       last.endMs = Math.max(last.endMs, c.endMs);
       last.textSnippet = [last.textSnippet, c.textSnippet].filter(Boolean).join(" ");
     } else {

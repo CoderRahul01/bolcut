@@ -51,7 +51,7 @@ export async function buildApp(
         ? true
         : config.corsOrigin.split(",").map((s) => s.trim()),
     credentials: true,
-    methods: ["GET", "HEAD", "POST", "OPTIONS"],
+    methods: ["GET", "HEAD", "POST", "PUT", "OPTIONS"],
     exposedHeaders: [
       "Accept-Ranges",
       "Content-Range",

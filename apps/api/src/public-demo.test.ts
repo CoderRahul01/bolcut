@@ -127,6 +127,17 @@ test("public demo enforces session isolation, duration cap, non-cache headers, a
     });
     assert.equal(crossProj.status, 404);
 
+    const crossCaptions = await fetch(`${address}/api/projects/${projA.project.id}/captions`, { headers: { cookie: cookieB } });
+    assert.equal(crossCaptions.status, 404);
+    const crossCorrection = await fetch(`${address}/api/projects/${projA.project.id}/captions`, { method: "PUT", headers: { "content-type": "application/json", cookie: cookieB }, body: JSON.stringify({}) });
+    assert.equal(crossCorrection.status, 404);
+    const crossAiConnection = await fetch(`${address}/api/projects/${projA.project.id}/ai-connection`, { headers: { cookie: cookieB } });
+    assert.equal(crossAiConnection.status, 404);
+    const crossAiChange = await fetch(`${address}/api/projects/${projA.project.id}/ai-connection`, { method: "PUT", headers: { "content-type": "application/json", cookie: cookieB }, body: JSON.stringify({ provider: "claude", consent: true }) });
+    assert.equal(crossAiChange.status, 404);
+    const crossExternalPlan = await fetch(`${address}/api/projects/${projA.project.id}/external-plan`, { method: "POST", headers: { "content-type": "application/json", cookie: cookieB }, body: JSON.stringify({ baseRevisionNumber: 0, operations: [{ type: "cut_segment", startMs: 0, endMs: 1000 }] }) });
+    assert.equal(crossExternalPlan.status, 404);
+
     const crossEdit = await fetch(`${address}/api/projects/${projA.project.id}/edits`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: cookieB },

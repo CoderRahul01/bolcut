@@ -11,7 +11,10 @@ import type {
 } from "@bolcut/shared";
 import {
   AlertCircle,
+  Bot,
   CheckCircle2,
+  Captions,
+  Download,
   Film,
   History,
   Loader2,
@@ -23,11 +26,12 @@ import {
   Volume2,
   ZoomIn,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { getVideoMediaUrl } from "@/lib/api";
+import type { ProjectAiConnection, ProjectAiProvider } from "@/lib/api";
 import { formatBytes, formatDurationCompact } from "@/lib/format";
 
-export type ToolCategory = "media" | "edit" | "audio" | "aspect" | "revisions";
+export type ToolCategory = "media" | "edit" | "audio" | "captions" | "ai" | "aspect" | "revisions";
 
 interface LeftToolRailProps {
   activeTab: ToolCategory;
@@ -46,6 +50,17 @@ interface LeftToolRailProps {
   isRendering: boolean;
   onApplyOperations: (ops: EditOperation[], label: string) => void;
   onUndo: () => void;
+  captionStatus: "ready" | "processing" | "available" | "empty" | "failed" | "loading" | "load_error";
+  onTranscribeCaptions: () => void;
+  onDownloadCaptions: () => void;
+  includeCaptions: boolean;
+  onIncludeCaptionsChange: (include: boolean) => void;
+  aiConnection: ProjectAiConnection | null;
+  aiConnectionError: string | null;
+  isUpdatingAiConnection: boolean;
+  onChangeAiConnection: (provider: ProjectAiProvider) => void;
+  onReviewExternalPlan: (input: unknown) => Promise<void>;
+  hasPendingProposal: boolean;
 }
 
 const RAIL_ITEMS: Array<{
@@ -56,6 +71,8 @@ const RAIL_ITEMS: Array<{
   { id: "media", label: "Media", icon: Film },
   { id: "edit", label: "Edit", icon: Scissors },
   { id: "audio", label: "Audio", icon: Volume2 },
+  { id: "captions", label: "Captions", icon: Captions },
+  { id: "ai", label: "AI", icon: Bot },
   { id: "aspect", label: "Ratio", icon: Maximize2 },
   { id: "revisions", label: "History", icon: History },
 ];
@@ -77,8 +94,26 @@ export function LeftToolRail({
   isRendering,
   onApplyOperations,
   onUndo,
+  captionStatus,
+  onTranscribeCaptions,
+  onDownloadCaptions,
+  includeCaptions,
+  onIncludeCaptionsChange,
+  aiConnection,
+  aiConnectionError,
+  isUpdatingAiConnection,
+  onChangeAiConnection,
+  onReviewExternalPlan,
+  hasPendingProposal,
 }: LeftToolRailProps) {
   const [dragActive, setDragActive] = useState(false);
+  const [consentConfirmed, setConsentConfirmed] = useState(false);
+  const [selectedAiProvider, setSelectedAiProvider] = useState<Exclude<ProjectAiProvider, "local">>("openrouter-free");
+  const [externalPlanText, setExternalPlanText] = useState("");
+  const [externalPlanError, setExternalPlanError] = useState<string | null>(null);
+  const [externalPlanLoading, setExternalPlanLoading] = useState(false);
+  const [aiView, setAiView] = useState<"connect" | "import">("connect");
+  useEffect(() => { setConsentConfirmed(false); setSelectedAiProvider("openrouter-free"); setExternalPlanText(""); setExternalPlanError(null); }, [projectDetails?.project.id]);
 
   // Contextual Edit form state
   const [trimStartSec, setTrimStartSec] = useState("2");
@@ -115,11 +150,11 @@ export function LeftToolRail({
   }
 
   return (
-    <div className="flex shrink-0">
+    <div className="studio-tools flex shrink-0">
       {/* Vertical Icon Rail */}
       <nav
         aria-label="Editing tools"
-        className="flex w-[64px] flex-col items-center gap-1 border-r border-[#E5E4EB] bg-white py-3"
+        className="studio-rail flex w-[64px] flex-col items-center gap-1 border-r border-[#E5E4EB] bg-white py-3"
       >
         {RAIL_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -150,7 +185,7 @@ export function LeftToolRail({
 
       {/* Contextual Drawer */}
       {panelOpen && (
-        <aside className="flex w-[276px] flex-col border-r border-[#E5E4EB] bg-white xl:w-[296px]">
+        <aside className="studio-drawer flex w-[276px] flex-col border-r border-[#E5E4EB] bg-white xl:w-[296px]">
           <div className="flex h-11 shrink-0 items-center justify-between border-b border-[#E5E4EB] px-4">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-[#777582]">
               {RAIL_ITEMS.find((i) => i.id === activeTab)?.label}
@@ -166,7 +201,49 @@ export function LeftToolRail({
           </div>
 
           <div className="flex-1 overflow-y-auto p-4">
+            {activeTab === "ai" && (
+              <section aria-label="AI connection" className="space-y-4">
+                <div><p className="text-sm font-semibold text-[#24232B]">Your editing assistant</p><p className="mt-2 text-xs leading-relaxed text-[#625b6b]">Choose how to bring an AI into your workflow. You review each suggestion.</p></div>
+                <div className="grid grid-cols-2 gap-1 rounded-xl bg-[#f3eff8] p-1" aria-label="AI workflow"><button type="button" aria-pressed={aiView === "connect"} onClick={() => setAiView("connect")} className={`rounded-lg px-2 py-2 text-xs font-semibold ${aiView === "connect" ? "bg-white text-[#503d75] shadow-sm" : "text-[#71687e]"}`}>Connect AI</button><button type="button" aria-pressed={aiView === "import"} onClick={() => setAiView("import")} className={`rounded-lg px-2 py-2 text-xs font-semibold ${aiView === "import" ? "bg-white text-[#503d75] shadow-sm" : "text-[#71687e]"}`}>Import a plan</button></div>
+                {aiView === "connect" && <>
+                {aiConnectionError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-xs text-red-700">{aiConnectionError}</p>}
+                {!hasProject ? <p className="text-xs text-[#777582]">Open a video to choose an assistant.</p> : !aiConnection ? <p role="status" className="text-xs text-[#777582]">{aiConnectionError ? "Reopen the project to retry." : "Loading connection…"}</p> : <>
+                  <div className="rounded-xl border border-[#e6dff0] bg-[#faf8fd] p-3"><p className="text-xs font-semibold text-[#31283d]">{aiConnection.provider === "local" ? "Local planner active" : `${aiConnection.provider === "claude" ? "Claude" : aiConnection.provider === "nemotron-free" ? "Nemotron 3 Ultra" : "OpenRouter Free"} ${(aiConnection.provider === "claude" ? aiConnection.claudeAvailable : aiConnection.openrouterAvailable) ? "connected" : "unavailable"}`}</p><p className="mt-1 text-xs leading-relaxed text-[#6d6477]">{aiConnection.provider === "local" ? "Instructions stay with this BolCut server." : "Eligible requests may use this connection. If unavailable, BolCut uses its local planner."}</p></div>
+                  {aiConnection.provider !== "local" ? <button type="button" disabled={isRendering || isUpdatingAiConnection} onClick={() => { setConsentConfirmed(false); onChangeAiConnection("local"); }} className="w-full rounded-lg border border-[#d6cce5] px-3 py-2.5 text-xs font-semibold text-[#514064] hover:bg-[#f5f0fa] disabled:opacity-50">Disconnect and use local</button> : <>
+                    <div><label htmlFor="ai-provider-choice" className="text-xs font-semibold text-[#31283d]">Connect an AI</label><select id="ai-provider-choice" value={selectedAiProvider} disabled={isRendering || isUpdatingAiConnection} onChange={(event) => { setSelectedAiProvider(event.target.value as Exclude<ProjectAiProvider, "local">); setConsentConfirmed(false); }} className="mt-2 w-full rounded-lg border border-[#d6cce5] bg-white px-3 py-2 text-xs text-[#31283d]"><option value="openrouter-free">OpenRouter · free router</option><option value="nemotron-free">OpenRouter · Nemotron 3 Ultra (free)</option><option value="claude">Anthropic · Claude</option></select></div>
+                    <p className="text-xs leading-relaxed text-[#625b6b]">Eligible requests send your instruction, recent commands, video metadata and transcript excerpts to {selectedAiProvider === "claude" ? "Anthropic" : "OpenRouter and its selected model provider"}. Video and audio files are not sent to the planner. {selectedAiProvider === "claude" ? "Claude API use may cost money." : "Free model availability and rate limits can change; providers may retain or use submitted content."}</p>
+                    {selectedAiProvider === "nemotron-free" && <p className="text-xs leading-relaxed text-[#625b6b]">NVIDIA advises against submitting confidential or personal data to its free endpoint. <a className="underline" href="https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b%3Afree" target="_blank" rel="noreferrer">Read the model’s data notice</a>.</p>}
+                    {!(selectedAiProvider === "claude" ? aiConnection.claudeAvailable : aiConnection.openrouterAvailable) ? <p className="rounded-lg bg-[#f4f1f7] p-3 text-xs leading-relaxed text-[#6d6477]">Unavailable on this server. The operator can configure {selectedAiProvider === "claude" ? "ANTHROPIC_API_KEY" : "OPENROUTER_API_KEY"} and enable external planning. The local planner remains available.</p> : <><label className="flex items-start gap-2 text-xs leading-relaxed text-[#51475b]"><input type="checkbox" checked={consentConfirmed} disabled={isRendering || isUpdatingAiConnection} onChange={(event) => setConsentConfirmed(event.target.checked)} className="mt-0.5 accent-[#7058C7]" /><span>I agree to share this project’s planning context with {selectedAiProvider === "claude" ? "Anthropic" : "OpenRouter and its model provider"}.</span></label><button type="button" disabled={!consentConfirmed || isRendering || isUpdatingAiConnection} onClick={() => onChangeAiConnection(selectedAiProvider)} className="w-full rounded-lg bg-[#7058C7] px-3 py-2.5 text-xs font-semibold text-white hover:bg-[#5E46B5] disabled:opacity-50">{isUpdatingAiConnection ? "Connecting…" : "Connect for this project"}</button></>}
+                  </>}
+                </>}
+                </>}
+                {aiView === "import" && hasProject && <div className="rounded-xl border border-[#e6dff0] bg-white p-3"><p className="text-xs font-semibold text-[#31283d]">Import a plan from another AI</p><p className="mt-2 text-xs leading-relaxed text-[#625b6b]">Paste typed editing operations from an external tool. BolCut checks the plan and opens it for your review; it does not send your video to that tool.</p><p className="mt-2 text-[11px] text-[#777582]">Current revision: <strong>{projectDetails?.activeRevision.revisionNumber}</strong>. Use millisecond timestamps on this revision.</p><label htmlFor="external-edit-plan" className="mt-3 block text-xs font-semibold text-[#51475b]">Edit plan JSON</label><textarea id="external-edit-plan" value={externalPlanText} maxLength={30000} onChange={(event) => { setExternalPlanText(event.target.value); setExternalPlanError(null); }} placeholder={`{"baseRevisionNumber":${projectDetails?.activeRevision.revisionNumber ?? 0},"operations":[{"type":"cut_segment","startMs":1000,"endMs":1500}]}`} className="mt-2 min-h-28 w-full resize-y rounded-lg border border-[#d6cce5] px-3 py-2 font-mono text-[11px] text-[#31283d] focus:outline focus:outline-2 focus:outline-[#7058C7]" />{externalPlanError && <p role="alert" className="mt-2 text-xs text-red-700">{externalPlanError}</p>}{hasPendingProposal && <p className="mt-2 text-xs text-[#625b6b]">Finish or cancel the current proposal first.</p>}<button type="button" disabled={!externalPlanText.trim() || isRendering || isUpdatingAiConnection || externalPlanLoading || hasPendingProposal} onClick={async () => { try { setExternalPlanLoading(true); setExternalPlanError(null); let input: unknown; try { input = JSON.parse(externalPlanText); } catch { throw new Error("Enter valid JSON for the edit plan."); } await onReviewExternalPlan(input); setExternalPlanText(""); } catch (error) { setExternalPlanError(error instanceof Error ? error.message : "Could not review this plan."); } finally { setExternalPlanLoading(false); } }} className="mt-3 w-full rounded-lg border border-[#bcaadd] px-3 py-2.5 text-xs font-semibold text-[#514064] hover:bg-[#f5f0fa] disabled:opacity-50">{externalPlanLoading ? "Checking plan…" : "Review external plan"}</button></div>}
+              </section>
+            )}
             {/* MEDIA TAB */}
+            {activeTab === "captions" && (
+              <section className="space-y-4" aria-label="Caption export">
+                <div>
+                  <p className="text-sm font-semibold text-[#24232B]">Captions for this edit</p>
+                  <p className="mt-2 text-xs leading-relaxed text-[#625b6b]">Review and correct the words on your video. Download an editable SRT file, or choose to include captions in your MP4.</p>
+                </div>
+                {!hasProject || !hasAudio ? (
+                  <p className="text-xs text-[#777582]">{!hasProject ? "Open a video to create captions." : "This video has no audio to transcribe."}</p>
+                ) : captionStatus === "processing" ? (
+                  <p role="status" className="flex items-center gap-2 text-xs text-[#625b6b]"><Loader2 className="h-4 w-4 animate-spin" /> Transcribing audio…</p>
+                ) : captionStatus === "loading" ? (
+                  <p role="status" className="text-xs text-[#625b6b]">Loading caption corrections…</p>
+                ) : captionStatus === "load_error" ? (
+                  <p role="alert" className="text-xs text-red-700">Could not load saved corrections. Reopen the project to retry.</p>
+                ) : captionStatus === "available" ? (
+                  <><p className="text-xs leading-relaxed text-[#625b6b]">Play or seek to a caption, then select a word on the video to correct it.</p><label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#ddd5ee] bg-[#f8f6fd] p-3 text-xs leading-relaxed text-[#40364f]"><input type="checkbox" checked={includeCaptions} disabled={isRendering} onChange={(event) => onIncludeCaptionsChange(event.target.checked)} className="mt-0.5 accent-[#7058C7]" /><span><strong className="block">Include captions in MP4</strong>Burn captions into your next video export.</span></label><button type="button" onClick={onDownloadCaptions} disabled={isRendering} className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#7058C7] px-3 py-2.5 text-xs font-semibold text-white hover:bg-[#5E46B5] disabled:opacity-50"><Download className="h-4 w-4" /> Download captions (.srt)</button></>
+                ) : captionStatus === "empty" ? (
+                  <p className="text-xs leading-relaxed text-[#625b6b]">No timed words remain in this edit. Captions need word-level timestamps.</p>
+                ) : (
+                  <><button type="button" onClick={onTranscribeCaptions} disabled={isRendering} className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#7058C7] px-3 py-2.5 text-xs font-semibold text-white hover:bg-[#5E46B5] disabled:opacity-50">{captionStatus === "failed" ? "Retry transcription" : "Transcribe video"}</button><p className="text-xs leading-relaxed text-[#777582]">Transcription runs using the configured speech service. You can review the result before exporting.</p></>
+                )}
+              </section>
+            )}
             {activeTab === "media" && (
               <div className="space-y-4">
                 <label
@@ -528,7 +605,7 @@ export function LeftToolRail({
 
                 <ActionCard
                   title="Remove Silences"
-                  description="Detect and cut dead air & pauses longer than 0.6s."
+                  description="Find quiet pauses for review before cutting."
                   icon={<Scissors className="h-4 w-4 text-[#7058C7]" />}
                   disabled={!canEdit || !hasAudio}
                   onClick={() =>

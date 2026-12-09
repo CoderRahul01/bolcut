@@ -55,10 +55,10 @@ export function Timeline({
   return (
     <section
       aria-label="Synchronized project timeline"
-      className="flex h-[152px] shrink-0 flex-col border-t border-[#E5E4EB] bg-white"
+      className="studio-timeline flex h-[152px] shrink-0 flex-col border-t border-[#E5E4EB] bg-white"
     >
       {/* Timeline Control Header */}
-      <div className="flex h-9 shrink-0 items-center justify-between border-b border-[#E5E4EB] px-4">
+      <div className="timeline-header flex h-9 shrink-0 items-center justify-between border-b border-[#E5E4EB] px-4">
         <div className="flex items-center gap-3 text-xs">
           <span className="font-semibold text-[#24232B]">Timeline</span>
           {activeRevision && (
@@ -140,6 +140,23 @@ export function Timeline({
         {/* Interactive Scrubber Area */}
         <div
           ref={trackAreaRef}
+          role="slider"
+          tabIndex={activeRevision ? 0 : -1}
+          aria-label="Seek video timeline"
+          aria-valuemin={0}
+          aria-valuemax={durationSec}
+          aria-valuenow={Math.min(currentTimeSec, durationSec)}
+          aria-valuetext={`${formatTimecode(currentTimeSec)} of ${formatTimecode(durationSec)}`}
+          onKeyDown={(e) => {
+            if (!activeRevision) return;
+            if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+              e.preventDefault();
+              onSeekTo(Math.min(durationSec, Math.max(0, currentTimeSec + (e.key === "ArrowRight" ? 1 : -1))));
+            } else if (e.key === "Home" || e.key === "End") {
+              e.preventDefault();
+              onSeekTo(e.key === "Home" ? 0 : durationSec);
+            }
+          }}
           onPointerDown={(e) => {
             if (!activeRevision) return;
             draggingRef.current = true;
@@ -150,6 +167,7 @@ export function Timeline({
             if (!draggingRef.current) return;
             seekFromClientX(e.clientX);
           }}
+          onPointerCancel={() => { draggingRef.current = false; }}
           onPointerUp={(e) => {
             if (draggingRef.current) {
               draggingRef.current = false;

@@ -1,5 +1,7 @@
 "use client";
 
+import { StudioHome } from "@/components/StudioHome";
+
 import type {
   AspectRatio,
   EditOperation,
@@ -9,8 +11,11 @@ import type {
   TranscriptResponse,
   VideoAsset,
   VideoTranscript,
+  CaptionCorrection,
+  CommandPlanResult,
 } from "@bolcut/shared";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { SPEECH_CLEANUP_COMMAND, selectedReviewOperations, buildRevisionCaptionCues, buildRevisionSrt } from "@bolcut/shared";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LeftToolRail, type ToolCategory } from "@/components/LeftToolRail";
 import { Timeline } from "@/components/Timeline";
 import { TopBar } from "@/components/TopBar";
@@ -31,11 +36,18 @@ import {
   fetchProject,
   fetchVideos,
   fetchVideoTranscript,
+  fetchCaptionCorrections,
+  fetchProjectAiConnection,
   getVideoMediaUrl,
   planProjectCommand,
   pollRenderJob,
   startProjectExport,
   startVideoTranscription,
+  saveCaptionCorrection,
+  setProjectAiConnection,
+  reviewExternalPlan,
+  type ProjectAiConnection,
+  type ProjectAiProvider,
   transcribeAudio,
   undoProjectEdit,
   uploadVideo,
@@ -55,7 +67,8 @@ export default function HomePage() {
 
   // Left rail state
   const [activeTab, setActiveTab] = useState<ToolCategory>("media");
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [showHome, setShowHome] = useState(true);
 
   // Upload state
   const [isUploading, setIsUploading] = useState(false);
@@ -71,8 +84,39 @@ export default function HomePage() {
   const [videoTranscript, setVideoTranscript] = useState<VideoTranscript | null>(
     null,
   );
+  const [captionData, setCaptionData] = useState<{ projectId: string; corrections: CaptionCorrection[]; error: string | null } | null>(null);
+  const [includeCaptions, setIncludeCaptions] = useState(false);
+  const [isSavingCaption, setIsSavingCaption] = useState(false);
+  const [isEditingCaption, setIsEditingCaption] = useState(false);
+  const [aiConnectionData, setAiConnectionData] = useState<{ projectId: string; connection: ProjectAiConnection | null; error: string | null } | null>(null);
+  const [isUpdatingAiConnection, setIsUpdatingAiConnection] = useState(false);
+  const captionProjectId = projectDetails?.project.id;
+  useEffect(() => {
+    if (!captionProjectId) return;
+    setIncludeCaptions(false);
+    setIsEditingCaption(false);
+    let cancelled = false;
+    setCaptionData(null);
+    void fetchCaptionCorrections(captionProjectId).then((corrections) => {
+      if (!cancelled) setCaptionData({ projectId: captionProjectId, corrections, error: null });
+    }).catch((error: unknown) => {
+      if (!cancelled) setCaptionData({ projectId: captionProjectId, corrections: [], error: error instanceof Error ? error.message : "Could not load caption corrections." });
+    });
+    return () => { cancelled = true; };
+  }, [captionProjectId]);
+  useEffect(() => {
+    if (!captionProjectId) return;
+    let cancelled = false;
+    setAiConnectionData(null);
+    void fetchProjectAiConnection(captionProjectId).then((connection) => {
+      if (!cancelled) setAiConnectionData({ projectId: captionProjectId, connection, error: null });
+    }).catch((error: unknown) => {
+      if (!cancelled) setAiConnectionData({ projectId: captionProjectId, connection: null, error: error instanceof Error ? error.message : "Could not load AI connection." });
+    });
+    return () => { cancelled = true; };
+  }, [captionProjectId]);
   const [isTranscribingVideo, setIsTranscribingVideo] = useState(false);
-  const deferredCommandRef = useRef<{ projectId: string; command: string } | null>(
+  const deferredCommandRef = useRef<{ projectId: string; command: string; pacing: "tight" | "balanced" | "relaxed" } | null>(
     null,
   );
 
@@ -81,6 +125,7 @@ export default function HomePage() {
     useState<VoiceInteractionState>("ready");
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [commandText, setCommandText] = useState("");
+  const [pausePacing, setPausePacing] = useState<"tight" | "balanced" | "relaxed">("balanced");
   const [transcriptMeta, setTranscriptMeta] =
     useState<TranscriptResponse | null>(null);
   const [micError, setMicError] = useState<string | null>(null);
@@ -111,6 +156,25 @@ export default function HomePage() {
   const selectedVideo =
     videos.find((v) => v.id === selectedVideoId) ?? videos[0] ?? null;
   const activeRevision = projectDetails?.activeRevision ?? null;
+  const cleanupProjectId = !showHome && projectDetails?.project.sourceVideoId === selectedVideo?.id &&
+    videoTranscript?.status === "completed" && activeRevision?.metadata.hasAudio ? projectDetails?.project.id : undefined;
+  const revisionNumber = activeRevision?.revisionNumber;
+  const cleanupKey = JSON.stringify([cleanupProjectId, revisionNumber, pausePacing]);
+  const [preparedCleanup, setPreparedCleanup] = useState<{ key: string; plan: CommandPlanResult } | null>(null);
+  const cleanupPlan = preparedCleanup?.key === cleanupKey ? preparedCleanup.plan : null;
+
+  useEffect(() => {
+    if (!cleanupProjectId) return;
+    let current = true;
+    const timer = setTimeout(() => {
+      void planProjectCommand(cleanupProjectId, SPEECH_CLEANUP_COMMAND, pausePacing).then((plan) => {
+        if (current && plan.baseRevisionNumber === revisionNumber && !plan.requiresTranscript) {
+          setPreparedCleanup({ key: cleanupKey, plan });
+        }
+      }).catch(() => { /* The cleanup button can retry a failed background analysis. */ });
+    }, 350);
+    return () => { current = false; clearTimeout(timer); };
+  }, [cleanupProjectId, revisionNumber, pausePacing, cleanupKey]);
   const activeMetadata =
     activeRevision?.metadata ?? selectedVideo?.metadata ?? null;
 
@@ -188,6 +252,7 @@ export default function HomePage() {
     setMicError(null);
     setExportJob(null);
     setPendingProposal(null);
+    setIsEditingCaption(false);
     setCurrentTimeSec(0);
     setIsPlaying(false);
     setHistory([]);
@@ -237,10 +302,10 @@ export default function HomePage() {
     }
   }, [selectedVideo?.id, loadProjectForVideo]);
 
-  const runDeferredPlan = useCallback(async (projectId: string, command: string) => {
+  const runDeferredPlan = useCallback(async (projectId: string, command: string, pacing: "tight" | "balanced" | "relaxed") => {
     setInteractionState("planning");
     try {
-      const plan = await planProjectCommand(projectId, command);
+      const plan = await planProjectCommand(projectId, command, pacing);
       if (activeProjectIdRef.current !== projectId) return;
       if (plan.status === "clarification_needed") {
         const msg = plan.clarification || plan.explanation;
@@ -303,7 +368,7 @@ export default function HomePage() {
             const deferred = deferredCommandRef.current;
             if (deferred) {
               deferredCommandRef.current = null;
-              void runDeferredPlan(deferred.projectId, deferred.command);
+              void runDeferredPlan(deferred.projectId, deferred.command, deferred.pacing);
             }
           } else if (res.transcript.status === "failed") {
             settled = true;
@@ -342,7 +407,11 @@ export default function HomePage() {
           setIsPlaying(false);
 
           if (job.kind === "export") {
-            setExportJob(job);
+            const exportIsCurrent = refreshed.latestJob?.id === job.id;
+            setExportJob(exportIsCurrent ? job : null);
+            if (!exportIsCurrent) {
+              setEditError("This export is out of date because captions or the edit changed. Export again for the latest version.");
+            }
             setInteractionState("completed");
             setHistory((prev) => [
               ...prev,
@@ -350,12 +419,12 @@ export default function HomePage() {
                 id: job.id,
                 userText: "Export MP4",
                 status: "completed",
-                bullets: ["Exported faststart H.264/AAC MP4 ready for download."],
+                bullets: [exportIsCurrent ? "Exported faststart H.264/AAC MP4 ready for download." : "The edit changed during export. Export again to get the latest version."],
                 revisionNumber: refreshed.project.activeRevisionNumber,
                 timestamp: new Date().toISOString(),
               },
             ]);
-            speakConcise("Export ready for download.");
+            speakConcise(exportIsCurrent ? "Export ready for download." : "The edit changed. Export again for the latest version.");
           } else {
             setExportJob(null);
             setInteractionState("completed");
@@ -523,6 +592,7 @@ export default function HomePage() {
       setVideos((prev) => [created, ...prev]);
       setSelectedVideoId(created.id);
       setUploadSuccess(`Uploaded ${created.originalFilename}`);
+      setShowHome(false);
     } catch (err) {
       setUploadError(
         err instanceof Error ? err.message : "Failed to upload video.",
@@ -543,7 +613,7 @@ export default function HomePage() {
         const deferred = deferredCommandRef.current;
         if (deferred) {
           deferredCommandRef.current = null;
-          await runDeferredPlan(deferred.projectId, deferred.command);
+          await runDeferredPlan(deferred.projectId, deferred.command, deferred.pacing);
         }
       } else if (res.transcript.status === "failed") {
         setIsTranscribingVideo(false);
@@ -699,13 +769,14 @@ export default function HomePage() {
     }
   }
 
-  async function handleSubmitCommand() {
-    const trimmed = commandText.trim();
-    if (!projectDetails?.project.id || !trimmed || isRendering || submittingRef.current) {
+  async function handleSubmitCommand(commandOverride?: string) {
+    const trimmed = (commandOverride ?? commandText).trim();
+    if (!projectDetails?.project.id || !trimmed || isRendering || isUpdatingAiConnection || submittingRef.current) {
       return;
     }
 
     submittingRef.current = true;
+    if (commandOverride) setCommandText(trimmed);
     setEditError(null);
     setMicError(null);
     setPendingProposal(null);
@@ -713,7 +784,7 @@ export default function HomePage() {
     pendingCommandLabelRef.current = trimmed;
 
     try {
-      const res = await applyProjectCommand(projectDetails.project.id, trimmed);
+      const res = await applyProjectCommand(projectDetails.project.id, trimmed, pausePacing);
       if (res.undone) {
         setProjectDetails({
           project: res.project,
@@ -748,6 +819,7 @@ export default function HomePage() {
           deferredCommandRef.current = {
             projectId: projectDetails.project.id,
             command: trimmed,
+            pacing: pausePacing,
           };
           setInteractionState("transcribing");
           await handleTranscribeVideo();
@@ -793,44 +865,37 @@ export default function HomePage() {
     }
   }
 
-  function handleRemoveProposalCut(cutIndex: number) {
-    setPendingProposal((prev) => {
-      if (!prev || !prev.plan.proposedCuts) return prev;
-      const target = prev.plan.proposedCuts[cutIndex];
-      if (!target) return prev;
-      const nextCuts = prev.plan.proposedCuts.filter((_, i) => i !== cutIndex);
-      let removedMatch = false;
-      const nextOps = prev.plan.operations.filter((op) => {
-        if (
-          !removedMatch &&
-          op.type === "cut_segment" &&
-          op.startMs === target.startMs &&
-          op.endMs === target.endMs
-        ) {
-          removedMatch = true;
-          return false;
-        }
-        return true;
-      });
-      return {
-        ...prev,
-        plan: {
-          ...prev.plan,
-          proposedCuts: nextCuts,
-          operations: nextOps,
-        },
-      };
-    });
+  async function handleSpeechCleanup() {
+    if (!projectDetails || !selectedVideo?.metadata.hasAudio || submittingRef.current) return;
+    const projectId = projectDetails.project.id;
+    submittingRef.current = true;
+    setEditError(null);
+    try {
+      if (cleanupPlan?.status === "proposal") {
+        setPendingProposal({ commandText: SPEECH_CLEANUP_COMMAND, plan: cleanupPlan });
+        setInteractionState("awaiting_confirmation");
+      } else if (videoTranscript?.status === "completed") {
+        await runDeferredPlan(projectId, SPEECH_CLEANUP_COMMAND, pausePacing);
+      } else {
+        deferredCommandRef.current = { projectId, command: SPEECH_CLEANUP_COMMAND, pacing: pausePacing };
+        setInteractionState("transcribing");
+        await handleTranscribeVideo();
+      }
+    } finally {
+      submittingRef.current = false;
+    }
   }
 
   async function handleConfirmProposal() {
-    if (!pendingProposal || pendingProposal.plan.operations.length === 0) return;
+    if (!pendingProposal) return;
     const { commandText: label, plan } = pendingProposal;
+    const operations = selectedReviewOperations(plan, pendingProposal.selection);
+    if (!operations.length) return;
     setPendingProposal(null);
-    await handleApplyOperations(plan.operations, label);
+    await handleApplyOperations(operations, label, plan.baseRevisionNumber);
   }
 
-  async function handleApplyOperations(ops: EditOperation[], label: string) {
+  async function handleApplyOperations(ops: EditOperation[], label: string, expectedRevisionNumber?: number) {
     if (!projectDetails?.project.id || isRendering || submittingRef.current) return;
 
     submittingRef.current = true;
@@ -840,7 +905,7 @@ export default function HomePage() {
     pendingCommandLabelRef.current = label;
 
     try {
-      const res = await applyProjectOperations(projectDetails.project.id, ops, label);
+      const res = await applyProjectOperations(projectDetails.project.id, ops, label, expectedRevisionNumber);
       if (!res.undone && !res.proposed) {
         setActiveJob(res.job);
       }
@@ -898,13 +963,15 @@ export default function HomePage() {
   }
 
   async function handleExport() {
-    if (!projectDetails?.project.id || isRendering || submittingRef.current) return;
+    if (!projectDetails?.project.id || isRendering || isSavingCaption || isEditingCaption || submittingRef.current) return;
     submittingRef.current = true;
     setEditError(null);
     setInteractionState("rendering");
 
     try {
-      const res = await startProjectExport(projectDetails.project.id);
+      if (includeCaptions && !captionSrt) throw new Error("Captions are unavailable for this edit. Open Captions to review them before exporting.");
+      const res = await startProjectExport(projectDetails.project.id, includeCaptions);
+      setExportJob(null);
       setActiveJob(res.job);
     } catch (err) {
       setEditError(err instanceof Error ? err.message : "Failed to export MP4.");
@@ -938,10 +1005,72 @@ export default function HomePage() {
       ? getVideoMediaUrl(selectedVideo.mediaUrl)
       : null;
 
+  const correctionsReady = Boolean(captionData && captionData.projectId === captionProjectId && !captionData.error);
+  const captionCues = useMemo(() => {
+    if (!projectDetails || !captionData || !correctionsReady || videoTranscript?.status !== "completed" || videoTranscript.videoId !== projectDetails.project.sourceVideoId) return [];
+    return buildRevisionCaptionCues(videoTranscript, projectDetails.activeRevision.timelineMap, captionData.corrections);
+  }, [projectDetails, videoTranscript, captionData, correctionsReady]);
+  const captionSrt = useMemo(() => {
+    if (!projectDetails || !captionData || !correctionsReady || videoTranscript?.status !== "completed" || videoTranscript.videoId !== projectDetails.project.sourceVideoId) return "";
+    return buildRevisionSrt(videoTranscript, projectDetails.activeRevision.timelineMap, captionData.corrections);
+  }, [projectDetails, videoTranscript, captionData, correctionsReady]);
+
+  const currentCaptionTranscript = videoTranscript?.videoId === projectDetails?.project.sourceVideoId ? videoTranscript : null;
+  const captionStatus = captionData?.projectId !== captionProjectId ? "loading" : captionData?.error ? "load_error" : isTranscribingVideo ? "processing" : currentCaptionTranscript?.status === "failed" ? "failed" : currentCaptionTranscript?.status === "completed" ? (captionSrt ? "available" : "empty") : "ready";
+
+  async function handleSaveCaption(correction: CaptionCorrection) {
+    if (!captionProjectId) throw new Error("Open a project first.");
+    setIsSavingCaption(true);
+    try {
+      const saved = await saveCaptionCorrection(captionProjectId, correction);
+      setCaptionData((previous) => previous?.projectId === captionProjectId ? { ...previous, corrections: [...previous.corrections.filter((item) => item.segmentIndex !== saved.segmentIndex || item.wordIndex !== saved.wordIndex), saved] } : previous);
+      setExportJob(null);
+    } finally { setIsSavingCaption(false); }
+  }
+
+  async function handleAiConnectionChange(provider: ProjectAiProvider) {
+    if (!captionProjectId || isUpdatingAiConnection) return;
+    const projectId = captionProjectId;
+    setIsUpdatingAiConnection(true);
+    try {
+      const connection = await setProjectAiConnection(projectId, provider);
+      setAiConnectionData((previous) => previous?.projectId === projectId ? { projectId, connection, error: null } : previous);
+    } catch (error) {
+      setAiConnectionData((previous) => previous?.projectId === projectId ? { ...previous, error: error instanceof Error ? error.message : "Could not update AI connection." } : previous);
+    } finally { setIsUpdatingAiConnection(false); }
+  }
+
+  async function handleReviewExternalPlan(input: unknown) {
+    const projectId = projectDetails?.project.id;
+    if (!projectId || isRendering || submittingRef.current || pendingProposal) throw new Error("Finish the current action before reviewing a plan.");
+    submittingRef.current = true;
+    setInteractionState("planning");
+    try {
+      const plan = await reviewExternalPlan(projectId, input);
+      if (activeProjectIdRef.current !== projectId) throw new Error("The project changed. Open it again to review this plan.");
+      setPendingProposal({ commandText: "External AI plan", plan });
+      setInteractionState("awaiting_confirmation");
+    } catch (error) {
+      if (activeProjectIdRef.current === projectId) setInteractionState("ready");
+      throw error;
+    } finally { submittingRef.current = false; }
+  }
+
+  function downloadCaptions() {
+    if (!captionSrt || !projectDetails) return;
+    const url = URL.createObjectURL(new Blob([captionSrt], { type: "application/x-subrip;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${projectDetails.project.sourceVideo.originalFilename.replace(/\.[^.]+$/, "") || "bolcut"}-captions.srt`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F8F9FC] text-[#24232B]">
+    <div className={`studio-app ${showHome ? "is-home" : ""} flex h-screen w-screen flex-col overflow-hidden bg-[#F8F9FC] text-[#24232B]`}>
       <TopBar
-        projectDetails={projectDetails}
+        projectDetails={showHome ? null : projectDetails}
+        onHome={() => { setIsEditingCaption(false); setShowHome(true); }}
         isRendering={isRendering}
         isPlanning={isPlanning}
         isTranscribingVideo={isTranscribingVideo}
@@ -954,9 +1083,17 @@ export default function HomePage() {
         onUndo={() => void handleUndo()}
         onExport={() => void handleExport()}
         onCancelJob={() => void handleCancelJob()}
+        includeCaptions={includeCaptions}
+        isSavingCaption={isSavingCaption}
+        isEditingCaption={isEditingCaption}
+        aiProvider={aiConnectionData?.connection?.provider}
+        aiAvailable={aiConnectionData?.connection?.provider === "claude" ? aiConnectionData.connection.claudeAvailable : aiConnectionData?.connection?.openrouterAvailable}
       />
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      {showHome ? (
+        <StudioHome videos={videos} isUploading={isUploading} uploadError={uploadError} onUpload={(file) => void handleUploadFile(file)} onOpen={(id) => { setSelectedVideoId(id); setShowHome(false); }} />
+      ) : (
+      <div className="studio-workspace flex min-h-0 flex-1 overflow-hidden">
         <LeftToolRail
           activeTab={activeTab}
           panelOpen={panelOpen}
@@ -974,13 +1111,28 @@ export default function HomePage() {
           uploadSuccess={uploadSuccess}
           projectDetails={projectDetails}
           activeMetadata={activeMetadata}
-          isRendering={isRendering}
-          onApplyOperations={(ops, label) => void handleApplyOperations(ops, label)}
+          isRendering={isRendering || isLoadingProject || isSavingCaption || isEditingCaption || isPlanning || isTranscribingVideo}
+          onApplyOperations={(ops, label) => {
+            if (ops.some((op) => op.type === "remove_silence")) void handleSubmitCommand("Remove unnecessary pauses");
+            else void handleApplyOperations(ops, label);
+          }}
           onUndo={() => void handleUndo()}
+          captionStatus={captionStatus}
+          onTranscribeCaptions={() => void handleTranscribeVideo()}
+          onDownloadCaptions={downloadCaptions}
+          includeCaptions={includeCaptions}
+          onIncludeCaptionsChange={setIncludeCaptions}
+          aiConnection={aiConnectionData && aiConnectionData.projectId === captionProjectId ? aiConnectionData.connection : null}
+          aiConnectionError={aiConnectionData && aiConnectionData.projectId === captionProjectId ? aiConnectionData.error : null}
+          isUpdatingAiConnection={isUpdatingAiConnection}
+          onChangeAiConnection={(provider) => void handleAiConnectionChange(provider)}
+          onReviewExternalPlan={handleReviewExternalPlan}
+          hasPendingProposal={Boolean(pendingProposal)}
         />
 
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <main className="studio-main flex min-w-0 flex-1 flex-col overflow-hidden">
           <VideoPreview
+            key={projectDetails?.project.id}
             videoRef={videoRef}
             mediaSrc={playerMediaSrc}
             metadata={activeMetadata}
@@ -994,6 +1146,9 @@ export default function HomePage() {
             errorMessage={editError}
             onTogglePlay={handleTogglePlay}
             onTimeUpdate={setCurrentTimeSec}
+            captionCues={captionCues}
+            onSaveCaption={handleSaveCaption}
+            onCaptionEditingChange={setIsEditingCaption}
             onPlayStateChange={setIsPlaying}
             onSelectAspectRatio={(ratio: AspectRatio) =>
               void handleApplyOperations(
@@ -1014,17 +1169,23 @@ export default function HomePage() {
         </main>
 
         <VoiceAssistantPanel
+          projectId={projectDetails?.project.id}
+          onPausePreview={() => videoRef.current?.pause()}
           hasProject={Boolean(projectDetails)}
           hasAudio={Boolean(activeMetadata?.hasAudio)}
+          durationSec={activeMetadata?.durationSec ?? null}
           plannerMode={health?.planner}
           videoTranscript={videoTranscript}
           isTranscribingVideo={isTranscribingVideo}
+          isUpdatingAiConnection={isUpdatingAiConnection}
           interactionState={interactionState}
           recordingSeconds={recordingSeconds}
           maxRecordingSec={
             health?.publicDemo?.enabled ? health.publicDemo.maxRecordingSec : null
           }
           commandText={commandText}
+          pausePacing={pausePacing}
+          onPausePacingChange={setPausePacing}
           onCommandTextChange={(val) => {
             setCommandText(val);
             if (val.trim() && interactionState !== "listening") {
@@ -1043,7 +1204,15 @@ export default function HomePage() {
           onStopRecording={handleStopRecording}
           onSubmitCommand={() => void handleSubmitCommand()}
           onConfirmProposal={() => void handleConfirmProposal()}
-          onRemoveProposalCut={handleRemoveProposalCut}
+          cleanupCount={cleanupPlan?.proposedCuts?.length}
+          onSpeechCleanup={() => void handleSpeechCleanup()}
+          onSelectCut={(key, selected) => setPendingProposal((prev) => prev && ({
+            ...prev, selection: { ...prev.selection, [key]: selected },
+          }))}
+          onReviewCut={(startMs) => {
+            handleSeekTo(Math.max(0, startMs / 1000 - 1));
+            void videoRef.current?.play().catch(() => setEditError("Press Play to listen to this section."));
+          }}
           onCancelProposal={() => {
             setPendingProposal(null);
             setInteractionState("ready");
@@ -1059,10 +1228,12 @@ export default function HomePage() {
             setEditError(null);
             setPendingProposal(null);
             setInteractionState("awaiting_confirmation");
+            document.getElementById("edit-command")?.focus();
           }}
           onTranscribeVideo={() => void handleTranscribeVideo()}
         />
       </div>
+      )}
     </div>
   );
 }

@@ -1376,15 +1376,16 @@ async function tryOpenRouterPlanner(
   commandText: string,
   context: PlanContext,
   fallback: CommandPlanResult,
+  freeModel?: "openrouter/free" | "nvidia/nemotron-3-ultra-550b-a55b:free",
 ): Promise<CommandPlanResult | null> {
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!apiKey) return null;
 
-  const baseUrl = (process.env.OPENROUTER_BASE_URL?.trim() || "https://openrouter.ai/api/v1").replace(
+  const baseUrl = (freeModel ? "https://openrouter.ai/api/v1" : process.env.OPENROUTER_BASE_URL?.trim() || "https://openrouter.ai/api/v1").replace(
     /\/$/,
     "",
   );
-  const models = resolveOpenRouterModels();
+  const models = freeModel ? [freeModel] : resolveOpenRouterModels();
 
   return runHarnessedChat(
     "openrouter",
@@ -1407,6 +1408,7 @@ async function tryOpenRouterPlanner(
           max_tokens: 4096,
           temperature: 0.1,
           messages: [{ role: "system", content: systemPrompt }, ...messages],
+          ...(freeModel ? { provider: { max_price: { prompt: 0, completion: 0, request: 0, image: 0 } } } : {}),
         }),
       });
       if (!res.ok) {
@@ -1573,6 +1575,7 @@ async function tryCloudflareWorkersAiPlanner(
 export async function planEditCommand(
   commandText: string,
   metadataOrContext?: VideoMetadata | PlanContext,
+  options?: { provider: "claude" } | { provider: "openrouter"; freeModel: "openrouter/free" | "nvidia/nemotron-3-ultra-550b-a55b:free" },
 ): Promise<CommandPlanResult> {
   const context: PlanContext =
     metadataOrContext && "durationSec" in metadataOrContext
@@ -1607,7 +1610,8 @@ export async function planEditCommand(
     return deterministic;
   }
 
-  const order = getProviderCascadeOrder({
+  const selectedAvailable = options?.provider === "claude" ? mode.claudeConfigured : options?.provider === "openrouter" ? mode.openrouterConfigured : false;
+  const order = options?.provider ? (selectedAvailable ? [options.provider] : []) : getProviderCascadeOrder({
     claudeConfigured: mode.claudeConfigured,
     openrouterConfigured: Boolean(mode.openrouterConfigured),
     cloudflareConfigured: Boolean(mode.cloudflareConfigured),
@@ -1617,7 +1621,7 @@ export async function planEditCommand(
   for (const provider of order) {
     const result =
       provider === "openrouter"
-        ? await tryOpenRouterPlanner(commandText, context, deterministic)
+        ? await tryOpenRouterPlanner(commandText, context, deterministic, options?.provider === "openrouter" ? options.freeModel : undefined)
         : provider === "claude"
           ? await tryClaudePlanner(commandText, context, deterministic)
           : provider === "cloudflare"

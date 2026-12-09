@@ -3,6 +3,8 @@ import { VideoAssetSchema } from "./media.js";
 
 export * from "./media.js";
 export * from "./editing.js";
+export * from "./captions.js";
+export * from "./cut-review.js";
 
 export const ALLOWED_VIDEO_EXTENSIONS = [
   ".mp4",
