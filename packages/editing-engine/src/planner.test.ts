@@ -6,7 +6,8 @@ import {
   planEditCommand,
   planEditCommandDeterministically,
 } from "./index.js";
-import { findFillerWordCuts } from "./transcript-analyzer.js";
+import { findFillerWordCuts, findTopicCutCandidates } from "./transcript-analyzer.js";
+import { resolvePauseCandidates } from "./pause-review.js";
 
 const SAMPLE_META: VideoMetadata = {
   durationSec: 30,
@@ -20,6 +21,35 @@ const SAMPLE_META: VideoMetadata = {
   formatName: "mp4",
   sizeBytes: 100000,
 };
+
+test("pause review protects recognized speech and keeps excluded cuts independent", () => {
+  const result = resolvePauseCandidates(
+    [{ startMs: 1000, endMs: 3000 }],
+    [{ startMs: 1800, endMs: 2200 }],
+    [{ startMs: 1200, endMs: 1400 }],
+    100,
+  );
+  assert.deepEqual(result.map(({startMs, endMs}) => [startMs, endMs]), [[1400, 1700], [2300, 2900]]);
+});
+
+test("transcript proposals preserve unselected speech between nearby cuts", () => {
+  const transcript: VideoTranscript = {
+    videoId: "test", status: "completed", language: "en", durationSec: 30,
+    fullText: "um I uh. apples. keep this. apples.", error: null, createdAt: "", updatedAt: "",
+    segments: [
+      { start: 0, end: 0.35, text: "um I uh", words: [
+        { word: "um", startMs: 0, endMs: 100 },
+        { word: "I", startMs: 120, endMs: 180 },
+        { word: "uh", startMs: 200, endMs: 350 },
+      ] },
+      { start: 1, end: 2, text: "apples" },
+      { start: 2.1, end: 2.4, text: "keep this" },
+      { start: 2.5, end: 3, text: "apples" },
+    ],
+  };
+  assert.deepEqual(findFillerWordCuts(transcript, SAMPLE_META).map(c => [c.startMs, c.endMs]), [[0, 80], [220, 350]]);
+  assert.deepEqual(findTopicCutCandidates(transcript, "remove apples", SAMPLE_META).map(c => [c.startMs, c.endMs]), [[1000, 2000], [2500, 3000]]);
+});
 
 test("detects elongated fillers at transcript boundaries without shaving isolated words", () => {
   const transcript: VideoTranscript = {
@@ -513,4 +543,25 @@ test("Cloudflare Workers AI Edge Gateway integrates into Propose-Probe-Compose H
       else process.env[k] = v;
     }
   }
+});
+
+
+test("real-style filler candidates preserve neighbouring words and flag uncertainty", () => {
+  const transcript: VideoTranscript = {
+    videoId: "test", status: "completed", language: "en", durationSec: 30,
+    fullText: "X or uh LinkedIn matlab", error: null, createdAt: "", updatedAt: "",
+    segments: [{ start: 20, end: 24, text: "X or uh LinkedIn matlab", words: [
+      { word: "or,", startMs: 20850, endMs: 21250, probability: 0.789 },
+      { word: "uh,", startMs: 21610, endMs: 22290, probability: 0.986 },
+      { word: "LinkedIn.", startMs: 22690, endMs: 22850, probability: 0.83 },
+      { word: "matlab", startMs: 23000, endMs: 23300, probability: 0.99 },
+      { word: "uh", startMs: 23500, endMs: 23800, probability: 0.51 },
+    ] }],
+  };
+  const cuts = findFillerWordCuts(transcript, SAMPLE_META);
+  assert.deepEqual(cuts.map(c => [c.startMs, c.endMs, c.confidence]), [[21610, 22290, "high"], [23000, 23300, "medium"], [23500, 23800, "medium"]]);
+  const plan = planEditCommandDeterministically("Remove unnecessary pauses and filler words", { metadata: SAMPLE_META, transcript });
+  assert.ok(plan.operations.some(op => op.type === "remove_silence"));
+  assert.ok(plan.operations.some(op => op.type === "cut_segment" && op.startMs === 21610 && op.endMs === 22290));
+  assert.equal(plan.status, "proposal");
 });

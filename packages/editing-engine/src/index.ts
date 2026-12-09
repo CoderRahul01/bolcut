@@ -1,6 +1,7 @@
 export { checkBinary, getBinaryCommand, type MediaBinary } from "./binaries.js";
 export {
   applyEditOperations,
+  renderCutAudition,
   detectSilenceIntervalsMs,
   estimateSilenceSavingsSec,
   exportProjectMp4,
@@ -17,6 +18,7 @@ export {
   type PlanContext,
 } from "./planner.js";
 export { MediaValidationError, parseFrameRate, probeVideo } from "./probe.js";
+export { resolvePauseCandidates } from "./pause-review.js";
 export {
   ProcessExecutionError,
   spawnProcess,
@@ -39,4 +41,5 @@ export {
   findFillerWordCuts,
   findTopicCutCandidates,
   mapSourceMsToOutputMs,
+  mapSourceRangeToCurrentTimeline,
 } from "./transcript-analyzer.js";

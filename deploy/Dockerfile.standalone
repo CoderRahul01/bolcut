@@ -27,7 +27,7 @@ RUN pnpm build && pnpm --filter @bolcut/web build
 FROM python:3.11-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg nginx ca-certificates curl \
+    && apt-get install -y --no-install-recommends ffmpeg nginx ca-certificates curl fonts-noto-core fontconfig \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Node.js 22 runtime matching web-builder ABI for native SQLite addons

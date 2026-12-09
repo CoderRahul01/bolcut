@@ -3,6 +3,7 @@
 import type { HealthResponse, ProjectDetailsResponse, RenderJob } from "@bolcut/shared";
 import {
   Activity,
+  ArrowLeft,
   CheckCircle2,
   Download,
   Loader2,
@@ -15,6 +16,7 @@ import { getApiBaseUrl, getVideoMediaUrl } from "@/lib/api";
 
 interface TopBarProps {
   projectDetails: ProjectDetailsResponse | null;
+  onHome: () => void;
   isRendering: boolean;
   isPlanning?: boolean;
   isTranscribingVideo?: boolean;
@@ -27,10 +29,16 @@ interface TopBarProps {
   onUndo: () => void;
   onExport: () => void;
   onCancelJob?: () => void;
+  includeCaptions?: boolean;
+  isSavingCaption?: boolean;
+  isEditingCaption?: boolean;
+  aiProvider?: "local" | "claude" | "openrouter-free" | "nemotron-free";
+  aiAvailable?: boolean;
 }
 
 export function TopBar({
   projectDetails,
+  onHome,
   isRendering,
   isPlanning = false,
   isTranscribingVideo = false,
@@ -43,6 +51,11 @@ export function TopBar({
   onUndo,
   onExport,
   onCancelJob,
+  includeCaptions = false,
+  isSavingCaption = false,
+  isEditingCaption = false,
+  aiProvider = "local",
+  aiAvailable = false,
 }: TopBarProps) {
   const [diagOpen, setDiagOpen] = useState(false);
   const diagRef = useRef<HTMLDivElement | null>(null);
@@ -62,7 +75,7 @@ export function TopBar({
   const canUndo = Boolean(
     activeRevision && activeRevision.revisionNumber > 0 && !isRendering && !isPlanning,
   );
-  const canExport = Boolean(projectDetails && !isRendering && !isPlanning);
+  const canExport = Boolean(projectDetails && !isRendering && !isPlanning && !isSavingCaption && !isEditingCaption);
   const allInfraHealthy = Boolean(
     health &&
       !healthError &&
@@ -73,10 +86,10 @@ export function TopBar({
   );
 
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-[#E5E4EB] bg-white px-4">
+    <header className="studio-topbar flex h-14 shrink-0 items-center justify-between border-b border-[#E5E4EB] bg-white px-4">
       {/* Left: Brand, Project Name, Status, Undo */}
       <div className="flex min-w-0 items-center gap-3">
-        <div className="flex items-center gap-2.5">
+        <button type="button" onClick={onHome} aria-label="Go to your videos" className="flex items-center gap-2.5 rounded-md">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src="/logo.png"
@@ -86,14 +99,20 @@ export function TopBar({
           <span className="hidden text-xs font-medium text-[#777582] xl:inline">
             Speak. Edit. Publish.
           </span>
-        </div>
+        </button>
 
         <div className="h-5 w-px bg-[#E5E4EB]" />
 
+        {projectDetails && (
+          <button type="button" onClick={onHome} className="studio-back inline-flex items-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-[#c9c2d1] hover:bg-white/10 hover:text-white" aria-label="Back to your videos">
+            <ArrowLeft className="h-4 w-4" /> <span className="hidden lg:inline">Videos</span>
+          </button>
+        )}
+
         {projectDetails ? (
-          <div className="flex min-w-0 items-center gap-2.5">
+          <div className="studio-project-status flex min-w-0 items-center gap-2.5">
             <span
-              className="max-w-[200px] truncate text-sm font-medium text-[#24232B] lg:max-w-[260px]"
+              className="studio-project-name max-w-[200px] truncate text-sm font-medium text-[#24232B] lg:max-w-[260px]"
               title={projectDetails.project.sourceVideo.originalFilename}
             >
               {projectDetails.project.sourceVideo.originalFilename}
@@ -132,9 +151,9 @@ export function TopBar({
                 Transcribing audio…
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#DCEADF] px-2.5 py-0.5 text-xs font-medium text-[#214E34]">
+              <span className="studio-save-status inline-flex items-center gap-1.5 rounded-full bg-[#DCEADF] px-2.5 py-0.5 text-xs font-medium text-[#214E34]">
                 <CheckCircle2 className="h-3 w-3" />
-                Saved · Rev #{activeRevision?.revisionNumber ?? 0}
+                Saved <span className="studio-revision-label">· Rev #{activeRevision?.revisionNumber ?? 0}</span>
               </span>
             )}
           </div>
@@ -156,7 +175,7 @@ export function TopBar({
 
       {/* Right: Optional Diagnostics Popover & Prominent Export */}
       <div className="flex items-center gap-2.5">
-        <div className="relative" ref={diagRef}>
+        <div className="studio-diagnostics relative" ref={diagRef}>
           <button
             type="button"
             onClick={() => setDiagOpen((v) => !v)}
@@ -231,17 +250,7 @@ export function TopBar({
                 <DiagRow
                   label="Intent Planner"
                   ok={true}
-                  value={
-                    health?.planner?.activeProvider === "openrouter"
-                      ? "OpenRouter Cascade + Local"
-                      : health?.planner?.activeProvider === "claude"
-                        ? "Claude + Local"
-                        : health?.planner?.activeProvider === "cloudflare"
-                          ? "Cloudflare AI + Local"
-                          : health?.planner?.activeProvider === "ollama"
-                            ? "Ollama + Local"
-                            : "Keyless Local"
-                  }
+                  value={aiProvider !== "local" && aiAvailable ? (aiProvider === "claude" ? "Claude + Local" : "OpenRouter + Local") : "Keyless Local"}
                 />
                 {health?.publicDemo?.enabled && (
                   <DiagRow
@@ -275,6 +284,8 @@ export function TopBar({
           type="button"
           onClick={onExport}
           disabled={!canExport}
+          title={isEditingCaption ? "Save or cancel your caption correction before exporting" : undefined}
+          aria-label={isEditingCaption ? "Finish caption edit before exporting" : includeCaptions ? "Export with captions" : "Export MP4"}
           className="inline-flex items-center gap-1.5 rounded-lg bg-[#7058C7] px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-[#5E46B5] disabled:cursor-not-allowed disabled:opacity-45"
         >
           {isRendering && activeJob?.kind === "export" ? (
@@ -282,7 +293,8 @@ export function TopBar({
           ) : (
             <Download className="h-3.5 w-3.5" />
           )}
-          Export MP4
+          <span className="hidden sm:inline">{isEditingCaption ? "Finish caption edit" : includeCaptions ? "Export with captions" : "Export MP4"}</span>
+          <span className="sm:hidden">{isEditingCaption ? "Finish edit" : "Export"}</span>
         </button>
       </div>
     </header>

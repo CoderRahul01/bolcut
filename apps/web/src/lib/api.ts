@@ -12,6 +12,7 @@ import type {
   VideoListResponse,
   VideoTranscript,
   VideoUploadResponse,
+  CaptionCorrection,
 } from "@bolcut/shared";
 
 export function getApiBaseUrl(): string {
@@ -75,6 +76,32 @@ export async function fetchHealth(): Promise<HealthResponse> {
     cache: "no-store",
   });
   return (await res.json()) as HealthResponse;
+}
+
+export async function fetchCaptionCorrections(projectId: string): Promise<CaptionCorrection[]> {
+  const res = await apiFetch(`/api/projects/${projectId}/captions`, { cache: "no-store" });
+  if (!res.ok) throw await parseErrorResponse(res, "Could not load caption corrections.");
+  return ((await res.json()) as { corrections: CaptionCorrection[] }).corrections;
+}
+
+export type ProjectAiProvider = "local" | "claude" | "openrouter-free" | "nemotron-free";
+export interface ProjectAiConnection { provider: ProjectAiProvider; claudeAvailable: boolean; openrouterAvailable: boolean }
+export async function fetchProjectAiConnection(projectId: string): Promise<ProjectAiConnection> {
+  const res = await apiFetch(`/api/projects/${projectId}/ai-connection`, { cache: "no-store" });
+  if (!res.ok) throw await parseErrorResponse(res, "Could not load AI connection.");
+  return (await res.json()) as ProjectAiConnection;
+}
+
+export async function setProjectAiConnection(projectId: string, provider: ProjectAiProvider): Promise<ProjectAiConnection> {
+  const res = await apiFetch(`/api/projects/${projectId}/ai-connection`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ provider, consent: provider !== "local" }) });
+  if (!res.ok) throw await parseErrorResponse(res, "Could not update AI connection.");
+  return (await res.json()) as ProjectAiConnection;
+}
+
+export async function saveCaptionCorrection(projectId: string, correction: CaptionCorrection): Promise<CaptionCorrection> {
+  const res = await apiFetch(`/api/projects/${projectId}/captions`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(correction) });
+  if (!res.ok) throw await parseErrorResponse(res, "Could not save caption correction.");
+  return ((await res.json()) as { correction: CaptionCorrection }).correction;
 }
 
 export async function fetchVideos(): Promise<VideoAsset[]> {
@@ -177,14 +204,17 @@ export async function fetchVideoTranscript(
   return (await res.json()) as { videoId: string; transcript: VideoTranscript };
 }
 
+export type PausePacing = "tight" | "balanced" | "relaxed";
+
 export async function planProjectCommand(
   projectId: string,
   command: string,
+  pacing?: PausePacing,
 ): Promise<CommandPlanResult> {
   const res = await apiFetch(`/api/projects/${projectId}/plan`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ command }),
+    body: JSON.stringify({ command, pacing }),
   });
 
   if (!res.ok) {
@@ -194,14 +224,30 @@ export async function planProjectCommand(
   return (await res.json()) as CommandPlanResult;
 }
 
+export async function fetchCutAudition(projectId: string, revision: number, startMs: number, endMs: number, signal: AbortSignal) {
+  const response = await apiFetch(`/api/projects/${projectId}/cut-audition`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ revision, startMs, endMs }), signal,
+  });
+  if (!response.ok) throw await parseErrorResponse(response, "Could not preview this join.");
+  return response.blob();
+}
+
+export async function reviewExternalPlan(projectId: string, input: unknown): Promise<CommandPlanResult> {
+  const res = await apiFetch(`/api/projects/${projectId}/external-plan`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) });
+  if (!res.ok) throw await parseErrorResponse(res, "Could not review this edit plan.");
+  return (await res.json()) as CommandPlanResult;
+}
+
 export async function applyProjectCommand(
   projectId: string,
   command: string,
+  pacing?: PausePacing,
 ): Promise<ApplyCommandResponse> {
   const res = await apiFetch(`/api/projects/${projectId}/edits`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ command }),
+    body: JSON.stringify({ command, pacing }),
   });
 
   if (!res.ok) {
@@ -215,11 +261,12 @@ export async function applyProjectOperations(
   projectId: string,
   operations: EditOperation[],
   command?: string,
+  expectedRevisionNumber?: number,
 ): Promise<ApplyCommandResponse> {
   const res = await apiFetch(`/api/projects/${projectId}/edits`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ operations, command }),
+    body: JSON.stringify({ operations, command, expectedRevisionNumber }),
   });
 
   if (!res.ok) {
@@ -243,9 +290,12 @@ export async function undoProjectEdit(projectId: string): Promise<ProjectDetails
 
 export async function startProjectExport(
   projectId: string,
+  includeCaptions = false,
 ): Promise<{ job: RenderJob; project: Project }> {
   const res = await apiFetch(`/api/projects/${projectId}/export`, {
     method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ includeCaptions }),
   });
 
   if (!res.ok) {

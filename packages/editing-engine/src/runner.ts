@@ -34,6 +34,7 @@ export function spawnProcess(
   options: {
     timeoutMs?: number;
     signal?: AbortSignal;
+    cwd?: string;
     onStdoutLine?: (line: string) => void;
   } = {},
 ): Promise<ProcessResult> {
@@ -48,6 +49,7 @@ export function spawnProcess(
   return new Promise((resolve, reject) => {
     const child = spawn(command, [...args], {
       shell: false,
+      cwd: options.cwd,
       stdio: ["ignore", "pipe", "pipe"],
     });
 

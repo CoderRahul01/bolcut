@@ -1,17 +1,26 @@
+import { randomUUID } from "node:crypto";
+import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import {
   applyEditOperations,
+  renderCutAudition,
   describeOperation,
   durationSecToMs,
+  detectSilenceIntervalsMs,
   EditValidationError,
-  estimateSilenceSavingsSec,
   exportProjectMp4,
+  getPlannerMode,
   planEditCommand,
+  planEditCommandDeterministically,
+  resolvePauseCandidates,
   validateOperationsSequence,
 } from "@bolcut/editing-engine";
 import {
+  SPEECH_CLEANUP_COMMAND,
   EditOperationSchema,
+  buildRevisionSrt,
   sanitizeFilename,
+  shortKeptSegmentsWarning,
   type EditOperation,
   type ExecutableEditOperation,
 } from "@bolcut/shared";
@@ -40,14 +49,24 @@ const JobParamsSchema = z.object({
   jobId: z.string().uuid(),
 });
 
+const PacingSchema = z.enum(["tight", "balanced", "relaxed"]);
 const PlanBodySchema = z.object({
   command: z.string().min(1),
+  pacing: PacingSchema.optional(),
+});
+
+const CaptionCorrectionSchema = z.object({
+  segmentIndex: z.number().int().nonnegative(), wordIndex: z.number().int().nonnegative(),
+  sourceStartMs: z.number().int().nonnegative(), sourceEndMs: z.number().int().nonnegative(),
+  originalText: z.string().max(1000), text: z.string().trim().min(1).max(120).refine((value) => !/[\r\n]/.test(value)),
 });
 
 const ApplyEditsBodySchema = z
   .object({
     command: z.string().optional(),
+    pacing: PacingSchema.optional(),
     operations: z.array(EditOperationSchema).optional(),
+    expectedRevisionNumber: z.number().int().nonnegative().optional(),
   })
   .refine(
     (body) => Boolean(body.command?.trim()) || (body.operations && body.operations.length > 0),
@@ -243,7 +262,7 @@ export function registerProjectRoutes(
     );
   }
 
-  async function planWithProjectContext(projectId: string, commandText: string) {
+  async function planWithProjectContext(projectId: string, commandText: string, pacing?: z.infer<typeof PacingSchema>) {
     const details = deps.projectRepo.getProjectDetails(projectId);
     if (!details) return null;
 
@@ -251,34 +270,189 @@ export function registerProjectRoutes(
     const previousCommands = deps.projectRepo.getRecentProjectCommands(projectId);
     const activeMeta = details.activeRevision.metadata;
 
-    let estimatedSilenceSavingsSec: number | undefined;
-    if (
-      activeMeta.hasAudio &&
-      /\b(shorter|compact|condense|pauses?|silences?|silent)\b/i.test(commandText)
-    ) {
-      const inputPath = getRevisionInputPath(
-        projectId,
-        details.activeRevision.revisionNumber,
-      );
-      if (inputPath) {
-        estimatedSilenceSavingsSec = await estimateSilenceSavingsSec(
-          inputPath,
-          activeMeta.durationSec,
-        ).catch(() => undefined);
-      }
-    }
-
-    const plan = await planEditCommand(commandText, {
+    const context = {
       metadata: activeMeta,
       timelineMap: details.activeRevision.timelineMap,
       transcript,
       previousCommands,
       activeRevisionNumber: details.activeRevision.revisionNumber,
-      estimatedSilenceSavingsSec,
-    });
+    };
+    const provider = commandText === SPEECH_CLEANUP_COMMAND ? null : deps.projectRepo.getProjectAiProvider(projectId);
+    const mode = getPlannerMode();
+    const remoteAllowed = !deps.config.publicDemoMode || process.env.ALLOW_PUBLIC_LLM === "true";
+    const providerAvailable = remoteAllowed && (provider === "claude" ? mode.claudeConfigured : Boolean(mode.openrouterConfigured));
+    let plan = provider && providerAvailable
+      ? await planEditCommand(commandText, context, provider === "claude" ? { provider: "claude" } : { provider: "openrouter", freeModel: provider === "nemotron-free" ? "nvidia/nemotron-3-ultra-550b-a55b:free" : "openrouter/free" })
+      : planEditCommandDeterministically(commandText, context);
+    if (provider && !providerAvailable) {
+      plan = { ...plan, warnings: [...(plan.warnings ?? []), "The selected provider is unavailable; this plan used local processing."] };
+    }
+    if (provider && plan.provider === "deterministic" && plan.status !== "clarification_needed") {
+      plan = { ...plan, status: "proposal", warnings: [...(plan.warnings ?? []), ...(providerAvailable ? ["This request used the local planner; the selected AI was not needed or did not respond."] : [])] };
+    }
+    if (plan.provider !== "deterministic" && plan.status !== "clarification_needed") {
+      // Never trust model-supplied candidate lists to describe different operations.
+      const cuts = plan.operations.filter((op) => op.type === "cut_segment");
+      plan = { ...plan, status: "proposal", proposedCuts: cuts.map((cut) => ({ startMs: cut.startMs, endMs: cut.endMs, reason: "Suggested by AI; listen before removing", confidence: "medium" as const })), estimatedDurationSec: undefined };
+    }
 
-    return { details, plan };
+    // Resolve pauses before review: render-time detection would otherwise remove
+    // ranges the creator never saw and could override an excluded candidate.
+    const silence = plan.operations.find((op) => op.type === "remove_silence");
+    // Preserve the selected amount of breathing room on both sides of a detected pause.
+    if (silence && pacing) {
+      const settings = { tight: { minSilenceMs: 450, paddingMs: 90 }, balanced: { minSilenceMs: 650, paddingMs: 200 }, relaxed: { minSilenceMs: 1050, paddingMs: 400 } } as const;
+      Object.assign(silence, settings[pacing]);
+    }
+    if (silence && plan.status !== "clarification_needed") {
+      if (!transcript || transcript.status !== "completed") {
+        plan = { ...plan, status: "proposal", requiresTranscript: true };
+      } else {
+        const inputPath = getRevisionInputPath(projectId, details.activeRevision.revisionNumber);
+        if (!inputPath) throw new Error("Unable to analyze the current video revision.");
+        const durationMs = durationSecToMs(activeMeta.durationSec);
+        const intervals = await detectSilenceIntervalsMs(inputPath, durationMs, silence.silenceThresholdDb, silence.minSilenceMs);
+        const speech = transcript.segments.flatMap((segment) => {
+          const words = segment.words?.length ? segment.words.map((word) => ({ startMs: word.startMs, endMs: word.endMs })) : [{ startMs: Math.round(segment.start * 1000), endMs: Math.round(segment.end * 1000) }];
+          return words.flatMap((word) => details.activeRevision.timelineMap.flatMap((part) => {
+            const start = Math.max(word.startMs, part.sourceStartMs);
+            const end = Math.min(word.endMs, part.sourceEndMs);
+            return end > start ? [{ startMs: part.outputStartMs + start - part.sourceStartMs, endMs: part.outputStartMs + end - part.sourceStartMs }] : [];
+          }));
+        });
+        const existingCuts = plan.operations.filter((op) => op.type === "cut_segment");
+        const pauses = resolvePauseCandidates(intervals, speech, existingCuts, silence.paddingMs);
+        const otherOps = plan.operations.filter((op) => op.type !== "remove_silence");
+        const pauseOps: EditOperation[] = pauses.map((range) => ({ type: "cut_segment", ...range }));
+        const pauseCuts = pauses.map((range) => ({ ...range, reason: "Low-volume pause; listen before removing", confidence: "medium" as const }));
+        const operations = [...otherOps, ...pauseOps];
+        plan = {
+          ...plan,
+          status: operations.length ? "proposal" : "clarification_needed",
+          operations,
+          proposedCuts: [...(plan.proposedCuts ?? []), ...pauseCuts],
+          explanation: operations.length ? "Review the proposed cuts and other edits before applying." : "No reviewable pauses were found. Try specifying a range.",
+          clarification: operations.length ? undefined : "No reviewable pauses were found. Try specifying a range.",
+          estimatedDurationSec: undefined,
+          warnings: [...(plan.warnings ?? []), "Low-volume audio can include speech. Listen to each proposed pause before applying."],
+        };
+      }
+    }
+
+    const shortSectionWarning = shortKeptSegmentsWarning(plan.operations, durationSecToMs(activeMeta.durationSec));
+    if (shortSectionWarning) plan = { ...plan, warnings: [...(plan.warnings ?? []), shortSectionWarning] };
+    return { details, plan: { ...plan, baseRevisionNumber: details.activeRevision.revisionNumber } };
   }
+
+  app.post("/api/projects/:id/cut-audition", async (request, reply) => {
+    const params = ProjectIdParamsSchema.safeParse(request.params);
+    if (!params.success || !isProjectOwnedByRequest(params.data.id, request)) {
+      return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Project not found." } });
+    }
+    const details = deps.projectRepo.getProjectDetails(params.data.id);
+    if (!details) return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Project not found." } });
+    const revision = details.activeRevision;
+    const body = z.object({
+      revision: z.number().int().nonnegative(), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive(),
+    }).safeParse(request.body);
+    if (!body.success || body.data.startMs >= body.data.endMs || body.data.endMs > durationSecToMs(revision.metadata.durationSec)) {
+      return reply.code(400).send({ error: { code: "INVALID_RANGE", message: "Choose a cut inside the current video." } });
+    }
+    if (revision.revisionNumber !== body.data.revision) {
+      return reply.code(409).send({ error: { code: "STALE_REVISION", message: "Review the cut on the current revision." } });
+    }
+    const input = getRevisionInputPath(params.data.id, revision.revisionNumber);
+    if (!input) return reply.code(404).send({ error: { code: "MEDIA_MISSING", message: "Revision media unavailable." } });
+    const sessionId = getSessionIdFromRequest(request);
+    if (deps.concurrencyGuard && !deps.concurrencyGuard.tryAcquireRender(sessionId, deps.config.publicDemoMode)) {
+      return reply.code(429).send({ error: { code: "DEMO_BUSY", message: "The renderer is busy. Try the preview again shortly." } });
+    }
+    const output = path.join(deps.config.storage.tmpDir, `audition-${randomUUID()}.mp4`);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    reply.raw.once("close", cancel);
+    try {
+      await renderCutAudition(input, output, revision.metadata, body.data, controller.signal);
+      return reply.header("Cache-Control", "private, no-store").type("video/mp4").send(await readFile(output));
+    } catch (error) {
+      request.log.warn(error, "Cut audition failed");
+      return reply.code(422).send({ error: { code: "AUDITION_FAILED", message: "Could not preview this join. You can still listen to the original." } });
+    } finally {
+      reply.raw.off("close", cancel);
+      deps.concurrencyGuard?.releaseRender(sessionId, deps.config.publicDemoMode);
+      await rm(output, { force: true });
+    }
+  });
+
+  app.get("/api/projects/:id/ai-connection", async (request, reply) => {
+    const params = ProjectIdParamsSchema.safeParse(request.params);
+    if (!params.success || !isProjectOwnedByRequest(params.data.id, request) || !deps.projectRepo.getProjectDetails(params.data.id)) return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Project not found." } });
+    const mode = getPlannerMode();
+    const allowed = !deps.config.publicDemoMode || process.env.ALLOW_PUBLIC_LLM === "true";
+    return { provider: deps.projectRepo.getProjectAiProvider(params.data.id) ?? "local", claudeAvailable: allowed && mode.claudeConfigured, openrouterAvailable: allowed && Boolean(mode.openrouterConfigured) };
+  });
+
+  app.put("/api/projects/:id/ai-connection", async (request, reply) => {
+    const params = ProjectIdParamsSchema.safeParse(request.params);
+    if (!params.success || !isProjectOwnedByRequest(params.data.id, request) || !deps.projectRepo.getProjectDetails(params.data.id)) return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Project not found." } });
+    const body = z.object({ provider: z.enum(["local", "claude", "openrouter-free", "nemotron-free"]), consent: z.boolean().optional() }).safeParse(request.body);
+    if (!body.success || (body.data.provider !== "local" && body.data.consent !== true)) return reply.code(400).send({ error: { code: "CONSENT_REQUIRED", message: "Explicit project consent is required to connect an AI provider." } });
+    const mode = getPlannerMode();
+    const allowed = !deps.config.publicDemoMode || process.env.ALLOW_PUBLIC_LLM === "true";
+    const claudeAvailable = allowed && mode.claudeConfigured;
+    const openrouterAvailable = allowed && Boolean(mode.openrouterConfigured);
+    if ((body.data.provider === "claude" && !claudeAvailable) || ((body.data.provider === "openrouter-free" || body.data.provider === "nemotron-free") && !openrouterAvailable)) return reply.code(409).send({ error: { code: "PROVIDER_UNAVAILABLE", message: "The selected provider is not configured on this server." } });
+    deps.projectRepo.setProjectAiProvider(params.data.id, body.data.provider === "local" ? null : body.data.provider);
+    return { provider: body.data.provider, claudeAvailable, openrouterAvailable };
+  });
+
+  // External tools can describe typed edits, but this endpoint never applies them.
+  app.post("/api/projects/:id/external-plan", async (request, reply) => {
+    const params = ProjectIdParamsSchema.safeParse(request.params);
+    if (!params.success || !isProjectOwnedByRequest(params.data.id, request)) return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Project not found." } });
+    const details = deps.projectRepo.getProjectDetails(params.data.id);
+    if (!details) return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Project not found." } });
+    const body = z.object({ baseRevisionNumber: z.number().int().nonnegative(), operations: z.array(EditOperationSchema).min(1).max(100), explanation: z.string().max(500).optional() }).strict().safeParse(request.body);
+    if (!body.success) return reply.code(400).send({ error: { code: "INVALID_PLAN", message: "Provide the current revision and 1–100 valid edit operations." } });
+    if (body.data.baseRevisionNumber !== details.activeRevision.revisionNumber) return reply.code(409).send({ error: { code: "STALE_REVISION", message: "The project changed. Generate a plan for the current revision." } });
+    if (body.data.operations.some((op) => op.type === "remove_silence" || op.type === "undo")) return reply.code(400).send({ error: { code: "INVALID_PLAN", message: "External plans must use explicit cut ranges; undo and automatic silence removal are unavailable here." } });
+    const durationMs = durationSecToMs(details.activeRevision.metadata.durationSec);
+    const cuts = body.data.operations.filter((op) => op.type === "cut_segment");
+    if (cuts.some((cut) => cut.endMs > durationMs)) return reply.code(400).send({ error: { code: "TIMESTAMP_OUT_OF_RANGE", message: "A cut extends beyond the current video." } });
+    try {
+      const nonCuts = body.data.operations.filter((op) => op.type !== "cut_segment");
+      if (nonCuts.length) validateOperationsSequence(nonCuts, details.activeRevision.metadata);
+    } catch (error) {
+      return reply.code(400).send({ error: { code: error instanceof EditValidationError ? error.code : "INVALID_PLAN", message: error instanceof EditValidationError ? error.message : "Invalid editing operations." } });
+    }
+    return {
+      status: "proposal", provider: "external", baseRevisionNumber: body.data.baseRevisionNumber,
+      operations: body.data.operations,
+      proposedCuts: cuts.map((cut) => ({ startMs: cut.startMs, endMs: cut.endMs, reason: "External suggestion; listen before removing", confidence: "medium" })),
+      explanation: body.data.explanation || "Review every proposed change before applying.",
+      warnings: ["This plan came from an external tool. Check each change before applying.", ...([shortKeptSegmentsWarning(body.data.operations, durationMs)].filter((warning): warning is string => warning !== null))],
+    };
+  });
+
+  app.get("/api/projects/:id/captions", async (request, reply) => {
+    const params = ProjectIdParamsSchema.safeParse(request.params);
+    if (!params.success || !isProjectOwnedByRequest(params.data.id, request) || !deps.projectRepo.getProjectDetails(params.data.id)) return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Project not found." } });
+    return { corrections: deps.projectRepo.getCaptionCorrections(params.data.id) };
+  });
+
+  app.put("/api/projects/:id/captions", async (request, reply) => {
+    const params = ProjectIdParamsSchema.safeParse(request.params);
+    if (!params.success || !isProjectOwnedByRequest(params.data.id, request)) return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Project not found." } });
+    const details = deps.projectRepo.getProjectDetails(params.data.id);
+    if (!details) return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Project not found." } });
+    const body = CaptionCorrectionSchema.safeParse(request.body);
+    if (!body.success) return reply.code(400).send({ error: { code: "INVALID_CAPTION", message: "Enter a caption of 1 to 120 characters on one line." } });
+    const transcript = deps.projectRepo.getVideoTranscript(details.project.sourceVideoId);
+    const word = transcript?.status === "completed" ? transcript.segments[body.data.segmentIndex]?.words?.[body.data.wordIndex] : undefined;
+    if (!word || word.word !== body.data.originalText || word.startMs !== body.data.sourceStartMs || word.endMs !== body.data.sourceEndMs) return reply.code(409).send({ error: { code: "TRANSCRIPT_CHANGED", message: "The transcript changed. Reload the project before editing this caption." } });
+    deps.projectRepo.saveCaptionCorrection(params.data.id, body.data);
+    return { correction: body.data };
+  });
 
   // Preview command plan without rendering
   app.post("/api/projects/:id/plan", async (request: FastifyRequest, reply: FastifyReply) => {
@@ -302,7 +476,7 @@ export function registerProjectRoutes(
       });
     }
 
-    const result = await planWithProjectContext(params.data.id, body.data.command);
+    const result = await planWithProjectContext(params.data.id, body.data.command, body.data.pacing);
     if (!result) {
       return reply.code(404).send({
         error: { code: "PROJECT_NOT_FOUND", message: "Project not found." },
@@ -354,6 +528,14 @@ export function registerProjectRoutes(
       });
     }
 
+    if (body.data.expectedRevisionNumber !== undefined && body.data.expectedRevisionNumber !== details.activeRevision.revisionNumber) {
+      return reply.code(409).send({ error: { code: "STALE_REVISION", message: "This project changed since this plan was created. Review a new plan before applying." } });
+    }
+
+    if (body.data.operations?.some((operation) => operation.type === "remove_silence")) {
+      return reply.code(400).send({ error: { code: "REVIEW_REQUIRED", message: "Plan and review individual pause cuts before applying them." } });
+    }
+
     let operations: EditOperation[];
     let planExplanation = "";
     const commandText = body.data.command?.trim() || null;
@@ -362,7 +544,11 @@ export function registerProjectRoutes(
       operations = body.data.operations;
       planExplanation = operations.map(describeOperation).join(" → ");
     } else {
-      const planned = await planWithProjectContext(projectId, commandText!);
+      const planned = await planWithProjectContext(projectId, commandText!, body.data.pacing);
+      const current = deps.projectRepo.getProjectDetails(projectId);
+      if (!planned || !current || current.activeRevision.revisionNumber !== planned.details.activeRevision.revisionNumber || activeProjectLocks.has(projectId) || current.project.status === "rendering") {
+        return reply.code(409).send({ error: { code: "STALE_REVISION", message: "The project changed while planning. Review a new plan before applying." } });
+      }
       const plan = planned!.plan;
       if (plan.status === "clarification_needed") {
         return reply.code(422).send({
@@ -579,6 +765,16 @@ export function registerProjectRoutes(
       });
     }
 
+    const exportOptions = z.object({ includeCaptions: z.boolean().default(false) }).safeParse(request.body ?? {});
+    if (!exportOptions.success) return reply.code(400).send({ error: { code: "INVALID_REQUEST", message: "Invalid export options." } });
+    let captionSrt: string | undefined;
+    if (exportOptions.data.includeCaptions) {
+      const transcript = deps.projectRepo.getVideoTranscript(details.project.sourceVideoId);
+      if (transcript?.status !== "completed") return reply.code(422).send({ error: { code: "CAPTIONS_UNAVAILABLE", message: "Transcribe the video before exporting captions." } });
+      captionSrt = buildRevisionSrt(transcript, details.activeRevision.timelineMap, deps.projectRepo.getCaptionCorrections(projectId));
+      if (!captionSrt) return reply.code(422).send({ error: { code: "CAPTIONS_UNAVAILABLE", message: "No timed caption words remain in this edit." } });
+    }
+
     if (activeProjectLocks.has(projectId) || details.project.status === "rendering") {
       return reply.code(409).send({
         error: {
@@ -657,6 +853,7 @@ export function registerProjectRoutes(
           originalInputPath,
           originalMetadata: originalRevRecord?.revision.metadata,
           revisionsOperations,
+          captionSrt,
           signal: abortController.signal,
           onProgress: (pct, stage) => {
             deps.projectRepo.updateJobProgress(job.id, pct, stage);

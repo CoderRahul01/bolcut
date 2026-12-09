@@ -85,7 +85,7 @@ export function registerHealthRoutes(
             modelName: speech.modelName,
           }
         : speech,
-      planner: getPlannerMode(),
+      planner: { ...getPlannerMode(), activeProvider: "deterministic" },
       publicDemo: deps.config.publicDemoMode
         ? {
             enabled: true,

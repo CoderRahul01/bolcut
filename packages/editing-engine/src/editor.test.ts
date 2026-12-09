@@ -11,6 +11,8 @@ import {
   EditValidationError,
   exportProjectMp4,
   probeVideo,
+  mapOutputToSourceMs,
+  mapSourceMsToOutputMs,
 } from "./index.js";
 
 const execFileAsync = promisify(execFile);
@@ -117,6 +119,23 @@ test("FFmpeg engine executes trim, middle cut, audio ops, zoom, aspect ratio, si
       `Unexpected batch cut duration: ${batchRes.metadata.durationSec}`,
     );
     assert.equal(batchRes.timelineMap.length, 3);
+
+    // A short approved cut must remain absent from the rendered timeline.
+    const shortCut = await applyEditOperations({
+      inputPath: srcAv, outputPath: path.join(dir, "short-cut.mp4"), tmpDir: tmpWork,
+      inputMetadata: srcMeta,
+      operations: [{ type: "cut_segment", startMs: 1000, endMs: 1100 }, { type: "cut_segment", startMs: 2000, endMs: 2200 }],
+    });
+    assert.equal(shortCut.timelineMap.length, 3);
+    assert.equal(shortCut.timelineMap[0]?.sourceEndMs, 1000);
+    assert.equal(shortCut.timelineMap[1]?.sourceStartMs, 1100);
+
+    // A tiny kept span may contain a word; never discard it silently.
+    await assert.rejects(() => applyEditOperations({
+      inputPath: srcAv, outputPath: path.join(dir, "short-kept.mp4"), tmpDir: tmpWork,
+      inputMetadata: srcMeta,
+      operations: [{ type: "cut_segment", startMs: 1000, endMs: 2000 }, { type: "cut_segment", startMs: 2050, endMs: 3000 }],
+    }), (error: unknown) => error instanceof EditValidationError && error.code === "KEPT_SEGMENT_TOO_SHORT");
 
     // 3. Remove silence detects the 2s middle silent gap and shortens output
     const noSilenceOut = path.join(dir, "nosilence.mp4");
@@ -270,4 +289,61 @@ test("FFmpeg engine executes trim, middle cut, audio ops, zoom, aspect ratio, si
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("captioned export burns a timed cue into real frames without changing the source", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "bolcut caption's test-"));
+  try {
+    const source = path.join(dir, "source.mp4");
+    const output = path.join(dir, "captioned.mp4");
+    await execFileAsync("ffmpeg", ["-y", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=24:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", source]);
+    const before = await sha256(source);
+    const result = await exportProjectMp4({ inputPath: source, outputPath: output, tmpDir: dir, metadata: await probeVideo(source), captionSrt: "1\n00:00:00,500 --> 00:00:02,000\nHello BolCut\n" });
+    assert.equal(result.hasAudio, false);
+    const frameHash = async (time: string) => (await execFileAsync("ffmpeg", ["-v", "error", "-ss", time, "-i", output, "-frames:v", "1", "-f", "md5", "-"])).stdout;
+    assert.notEqual(await frameHash("0.1"), await frameHash("1.0"), "a caption must visibly change the timed frame");
+    assert.equal(await sha256(source), before);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("hard cuts soften audio joins without moving the timeline", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "bolcut-cut-audio-"));
+  try {
+    const input = path.join(dir, "source.mp4");
+    const output = path.join(dir, "cut.mp4");
+    await execFileAsync("ffmpeg", ["-y", "-f", "lavfi", "-i", "testsrc=duration=3:size=160x120:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", input]);
+    const meta = await probeVideo(input);
+    const result = await applyEditOperations({ inputPath: input, outputPath: output, tmpDir: dir, inputMetadata: meta, operations: [{ type: "cut_segment", startMs: 1000, endMs: 2000 }] });
+    assert.deepEqual(result.timelineMap.map(({ sourceStartMs, sourceEndMs }) => [sourceStartMs, sourceEndMs]), [[0, 1000], [2000, 3000]]);
+    assert.ok(Math.abs(result.metadata.durationSec - 2) < 0.08);
+    const pcm = path.join(dir, "audio.f32");
+    await execFileAsync("ffmpeg", ["-y", "-i", output, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", pcm]);
+    const data = await readFile(pcm);
+    const rms = (from: number, to: number) => {
+      let power = 0, count = 0;
+      for (let i = Math.round(from * 48000); i < Math.round(to * 48000); i++) { const sample = data.readFloatLE(i * 4); power += sample * sample; count++; }
+      return Math.sqrt(power / count);
+    };
+    assert.ok(rms(0.998, 1.002) < rms(0.970, 0.980) * 0.75, "audio should fade at the join");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("timeline mapping uses the incoming shot at a cut boundary", () => {
+  const map = [
+    { sourceStartMs: 0, sourceEndMs: 1000, outputStartMs: 0, outputEndMs: 1000 },
+    { sourceStartMs: 2000, sourceEndMs: 3000, outputStartMs: 1000, outputEndMs: 2000 },
+  ];
+  assert.equal(mapOutputToSourceMs(map, 999), 999);
+  assert.equal(mapOutputToSourceMs(map, 1000), 2000);
+  assert.equal(mapOutputToSourceMs(map, 2000), 3000);
+  assert.equal(mapOutputToSourceMs(map, 2001), null);
+  assert.equal(mapSourceMsToOutputMs(map, 999), 999);
+  assert.equal(mapSourceMsToOutputMs(map, 1000), null);
+  assert.equal(mapSourceMsToOutputMs(map, 2000), 1000);
+  assert.equal(mapSourceMsToOutputMs(map, 3000), 2000);
 });

@@ -1,0 +1,19 @@
+#cloud-config
+package_update: true
+packages:
+  - git
+  - docker.io
+  - docker-compose-v2
+  - openssl
+runcmd:
+  - |
+    set -eu
+    systemctl enable --now docker
+    git clone https://github.com/CoderRahul01/bolcut.git /opt/bolcut
+    cd /opt/bolcut
+    git checkout --detach __REVISION__
+    umask 077
+    printf 'SESSION_SECRET=%s\nALLOW_PUBLIC_LLM=false\n' "$(openssl rand -hex 32)" > .env
+    docker compose -f docker-compose.public.yml up -d --build
+    docker volume create bolcut_tls
+    docker run -d --name bolcut-tls --restart unless-stopped --network host -v bolcut_tls:/data caddy:2-alpine caddy reverse-proxy --from https://__FQDN__ --to http://127.0.0.1:8090

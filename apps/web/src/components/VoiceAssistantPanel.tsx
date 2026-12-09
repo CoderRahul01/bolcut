@@ -1,5 +1,7 @@
 "use client";
 
+import { CutAudition } from "./CutAudition";
+import { selectedReviewOperations, shortKeptSegmentsWarning, SHORT_SECTION_WARNING_PREFIX } from "@bolcut/shared";
 import type {
   CommandPlanResult,
   PlannerMode,
@@ -13,14 +15,16 @@ import {
   HelpCircle,
   Loader2,
   Mic,
+  Scissors,
+  ArrowUpRight,
   Send,
   Square,
   Volume2,
   VolumeX,
   X,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
-import { formatDurationCompact, formatTimerSeconds } from "@/lib/format";
+import { useEffect, useRef, useState } from "react";
+import { formatDurationCompact, formatProposedOperation, formatTimerSeconds } from "@/lib/format";
 
 export type VoiceInteractionState =
   | "ready"
@@ -46,18 +50,25 @@ export interface AssistantHistoryEntry {
 export interface PendingProposal {
   commandText: string;
   plan: CommandPlanResult;
+  selection?: Record<string, boolean>;
 }
 
 interface VoiceAssistantPanelProps {
+  projectId?: string;
+  onPausePreview: () => void;
   hasProject: boolean;
   hasAudio: boolean;
+  durationSec: number | null;
   plannerMode?: PlannerMode;
   videoTranscript: VideoTranscript | null;
   isTranscribingVideo: boolean;
+  isUpdatingAiConnection: boolean;
   interactionState: VoiceInteractionState;
   recordingSeconds: number;
   maxRecordingSec?: number | null;
   commandText: string;
+  pausePacing: "tight" | "balanced" | "relaxed";
+  onPausePacingChange: (value: "tight" | "balanced" | "relaxed") => void;
   onCommandTextChange: (value: string) => void;
   transcriptMeta: TranscriptResponse | null;
   micError: string | null;
@@ -69,7 +80,10 @@ interface VoiceAssistantPanelProps {
   onStopRecording: () => void;
   onSubmitCommand: () => void;
   onConfirmProposal: () => void;
-  onRemoveProposalCut: (cutIndex: number) => void;
+  cleanupCount?: number;
+  onSpeechCleanup: () => void;
+  onSelectCut: (key: string, selected: boolean) => void;
+  onReviewCut: (startMs: number) => void;
   onCancelProposal: () => void;
   onClearCommand: () => void;
   onPickSuggestion: (text: string) => void;
@@ -77,10 +91,9 @@ interface VoiceAssistantPanelProps {
 }
 
 const SUGGESTED_COMMANDS = [
-  "Starting ke 5 seconds hata do.",
-  "Meri voice clear karo.",
-  "Remove unnecessary pauses and filler words.",
-  "Make this an Instagram Reel.",
+  { text: "Starting ke 5 seconds hata do.", needsAudio: false, minDuration: 5 },
+  { text: "Meri voice clear karo.", needsAudio: true, minDuration: 0 },
+  { text: "Make this an Instagram Reel.", needsAudio: false, minDuration: 0 },
 ];
 
 const STATE_BADGE_MAP: Record<
@@ -100,7 +113,7 @@ const STATE_BADGE_MAP: Record<
     className: "bg-[#EEE9FA] text-[#7058C7]",
   },
   awaiting_confirmation: {
-    label: "Awaiting confirmation",
+    label: "Ready to apply",
     className: "bg-[#EEE9FA] text-[#7058C7]",
   },
   planning: {
@@ -126,15 +139,20 @@ const STATE_BADGE_MAP: Record<
 };
 
 export function VoiceAssistantPanel({
+  projectId, onPausePreview,
   hasProject,
   hasAudio,
+  durationSec,
   plannerMode,
   videoTranscript,
   isTranscribingVideo,
+  isUpdatingAiConnection,
   interactionState,
   recordingSeconds,
   maxRecordingSec,
   commandText,
+  pausePacing,
+  onPausePacingChange,
   onCommandTextChange,
   transcriptMeta,
   micError,
@@ -146,38 +164,49 @@ export function VoiceAssistantPanel({
   onStopRecording,
   onSubmitCommand,
   onConfirmProposal,
-  onRemoveProposalCut,
+  cleanupCount,
+  onSelectCut,
+  onSpeechCleanup,
+  onReviewCut,
   onCancelProposal,
   onClearCommand,
   onPickSuggestion,
   onTranscribeVideo,
 }: VoiceAssistantPanelProps) {
-  const historyEndRef = useRef<HTMLDivElement | null>(null);
+  const threadRef = useRef<HTMLDivElement | null>(null);
+  const proposalRef = useRef<HTMLDivElement | null>(null);
+  const [reviewedCut, setReviewedCut] = useState<string | null>(null);
+  const [audition, setAudition] = useState<{ startMs: number; endMs: number } | null>(null);
+  const hasProposal = Boolean(pendingProposal);
 
   useEffect(() => {
-    historyEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [history.length, pendingProposal, micError]);
+    const thread = threadRef.current;
+    if (!thread) return;
+    if (hasProposal && proposalRef.current) {
+      const top = proposalRef.current.getBoundingClientRect().top - thread.getBoundingClientRect().top + thread.scrollTop;
+      thread.scrollTo({ top: Math.max(0, top - 12), behavior: "smooth" });
+    } else {
+      thread.scrollTo({ top: thread.scrollHeight, behavior: "smooth" });
+    }
+  }, [history.length, hasProposal, micError]);
+
+  useEffect(() => { if (!hasProposal) { setReviewedCut(null); setAudition(null); } }, [hasProposal]);
 
   const isListening = interactionState === "listening";
   const isBusy =
+    isUpdatingAiConnection ||
     interactionState === "transcribing" ||
     interactionState === "planning" ||
     interactionState === "rendering";
+  const operations = pendingProposal ? selectedReviewOperations(pendingProposal.plan, pendingProposal.selection) : [];
+  const warnings = (pendingProposal?.plan.warnings ?? []).filter((warning) => !warning.startsWith(SHORT_SECTION_WARNING_PREFIX));
+  const shortSections = shortKeptSegmentsWarning(operations, Math.round((durationSec ?? 0) * 1000));
+  if (shortSections) warnings.push(shortSections);
   const badge = STATE_BADGE_MAP[interactionState];
 
-  const plannerLabel =
-    plannerMode?.activeProvider === "openrouter"
-      ? "OpenRouter Harness + Local"
-      : plannerMode?.activeProvider === "claude"
-        ? "Claude + Local Planner"
-        : plannerMode?.activeProvider === "cloudflare"
-          ? "Cloudflare Workers AI + Local"
-          : plannerMode?.activeProvider === "ollama"
-            ? "Ollama + Local Planner"
-            : "Keyless Local Planner";
 
   return (
-    <aside className="flex min-h-0 w-[328px] shrink-0 flex-col border-l border-[#E5E4EB] bg-white xl:w-[368px]">
+    <aside className="studio-assistant flex min-h-0 w-[328px] shrink-0 flex-col border-l border-[#E5E4EB] bg-white xl:w-[368px]">
       {/* Header */}
       <div className="shrink-0 border-b border-[#E5E4EB] px-4 py-3">
         <div className="flex items-center justify-between gap-2">
@@ -205,7 +234,7 @@ export function VoiceAssistantPanel({
                   ? "Spoken feedback enabled"
                   : "Spoken feedback muted"
               }
-              aria-label="Toggle spoken feedback"
+              aria-label={spokenFeedbackEnabled ? "Mute spoken feedback" : "Enable spoken feedback"}
               className="rounded-md p-1 text-[#777582] hover:bg-[#F1F2F7] hover:text-[#24232B]"
             >
               {spokenFeedbackEnabled ? (
@@ -219,9 +248,7 @@ export function VoiceAssistantPanel({
 
         <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#777582]">
           <span>English · Hindi · Hinglish · Wispr Flow</span>
-          <span className="rounded bg-[#F1F2F7] px-1.5 py-0.5 text-[10px] font-medium text-[#777582]">
-            {plannerLabel}
-          </span>
+
         </div>
 
         {/* Video transcript readiness bar */}
@@ -235,7 +262,7 @@ export function VoiceAssistantPanel({
                   ? `Transcript ready (${videoTranscript.segments.length} segments)`
                   : videoTranscript?.status === "failed"
                     ? "Transcript failed (retry available)"
-                    : "Content transcript on demand"}
+                    : "Analyze speech when needed"}
             </span>
             {videoTranscript?.status !== "completed" &&
               !isTranscribingVideo &&
@@ -252,20 +279,56 @@ export function VoiceAssistantPanel({
         )}
       </div>
 
+      {hasAudio && !pendingProposal && (
+        <fieldset className="mx-4 mt-3 rounded-xl border border-[#E5E4EB] bg-[#F8F9FC] px-3 pb-3 pt-2" disabled={isBusy || isListening}>
+          <legend className="px-1 text-xs font-semibold text-[#24232B]">Pause pacing</legend>
+          <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#EBEAF0] p-1">
+            {([ ["tight", "Tight"], ["balanced", "Balanced"], ["relaxed", "More space"] ] as const).map(([value, label]) => (
+              <button key={value} type="button" aria-pressed={pausePacing === value} onClick={() => onPausePacingChange(value)} className={`rounded-md px-1 py-1.5 text-[11px] font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#7058C7] ${pausePacing === value ? "bg-white text-[#4f3a9a] shadow-sm" : "text-[#625b6b] hover:text-[#24232B]"}`}>{label}</button>
+            ))}
+          </div>
+          <p className="mt-2 text-[11px] leading-relaxed text-[#625b6b]">Choose how much breathing room to leave between phrases.</p>
+          <button type="button" disabled={!hasProject || isTranscribingVideo || videoTranscript?.status === "processing"} onClick={onSpeechCleanup} className="mt-2 w-full rounded-lg bg-[#58438f] px-3 py-2 text-xs font-semibold text-white hover:bg-[#493579] disabled:opacity-45">{cleanupCount ? `Review ${cleanupCount} suggested ${cleanupCount === 1 ? "cut" : "cuts"}` : "Find fillers and pauses"}</button>
+          <p className="mt-1 text-[11px] text-[#625b6b]">Review cuts before changing your video.</p>
+        </fieldset>
+      )}
+
       {/* Scrollable Conversation Thread */}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
+      <div ref={threadRef} className="assistant-thread min-h-0 flex-1 overflow-y-auto py-4" aria-live="polite">
+        <div className="space-y-3 px-4">
         {history.length === 0 && !pendingProposal && (
-          <div className="rounded-xl border border-[#E5E4EB] bg-[#F8F9FC] p-3">
+          <div className="assistant-intro rounded-xl border border-[#E5E4EB] bg-[#F8F9FC] p-4">
             <p className="text-xs font-medium text-[#24232B]">
-              Speak naturally — no rigid syntax
+              What would you like to change?
             </p>
             <p className="mt-1 text-[11px] leading-relaxed text-[#777582]">
-              Describe what you want in English, Hindi, or Hinglish—for example,
-              trimming dead air, cleaning filler words, improving voice clarity,
-              or reframing for Reels.
+              Describe a change in English, Hindi, or Hinglish. You can speak, dictate, or type.
             </p>
           </div>
         )}
+
+      {/* Suggested Commands (hidden when reviewing a proposal to keep composer roomy) */}
+      {!pendingProposal && history.length === 0 && (
+        <div className="assistant-suggestions pb-2">
+          <p className="mb-2 text-xs font-semibold text-[#6f667b]">Try a suggestion</p>
+          <div className="flex flex-wrap gap-1.5">
+            {SUGGESTED_COMMANDS.filter((cmd) =>
+              (!cmd.needsAudio || hasAudio) && (durationSec === null || durationSec > cmd.minDuration),
+            ).map((cmd) => (
+              <button
+                key={cmd.text}
+                type="button"
+                disabled={!hasProject || isListening || isBusy}
+                onClick={() => onPickSuggestion(cmd.text)}
+                className="rounded-lg border border-[#E5E4EB] bg-white px-3 py-2 text-xs text-[#393244] transition hover:border-[#7058C7] hover:bg-[#EEE9FA]/40 disabled:opacity-45"
+              >
+                {cmd.text}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
 
         {history.map((entry) => (
           <div key={entry.id} className="space-y-1.5">
@@ -321,12 +384,14 @@ export function VoiceAssistantPanel({
 
         {/* Proposed Editing Plan Card (for compact / filler / transcript cuts / partial edits) */}
         {pendingProposal && (
-          <div className="rounded-xl border border-[#7058C7]/40 bg-[#EEE9FA]/45 p-3 text-xs">
+          <div ref={proposalRef} className="rounded-2xl border border-[#d9d0ef] bg-[#f8f6fd] p-3.5 text-xs shadow-[0_8px_24px_rgba(59,42,87,0.05)]">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-[#24232B]">
-                Proposed Editing Plan
-              </span>
-              {pendingProposal.plan.originalDurationSec !== undefined &&
+              <div className="min-w-0">
+                <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#75668f]">Your edit, your call</p>
+                <h3 className="mt-1 text-sm font-semibold text-[#24232B]">Review your edit</h3>
+              </div>
+              {pendingProposal.plan.provider !== "deterministic" && <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-medium text-[#5E46B5]">AI suggestion · review</span>}
+              {!pendingProposal.plan.proposedCuts?.length && pendingProposal.plan.originalDurationSec !== undefined &&
                 pendingProposal.plan.estimatedDurationSec !== undefined && (
                   <span className="rounded-full bg-white px-2 py-0.5 font-mono text-[10px] text-[#5E46B5]">
                     {formatDurationCompact(pendingProposal.plan.originalDurationSec)} →{" "}
@@ -339,46 +404,52 @@ export function VoiceAssistantPanel({
               {pendingProposal.plan.explanation}
             </p>
 
-            {/* Candidate transcript cuts */}
-            {pendingProposal.plan.proposedCuts &&
-              pendingProposal.plan.proposedCuts.length > 0 && (
-                <div className="mt-2 space-y-1">
-                  <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#777582]">
-                    Candidate cuts ({pendingProposal.plan.proposedCuts.length})
-                  </span>
-                  <ul className="max-h-32 space-y-1 overflow-y-auto pr-1">
-                    {pendingProposal.plan.proposedCuts.map((cut, idx) => (
-                      <li
-                        key={`${cut.startMs}-${cut.endMs}-${idx}`}
-                        className="flex items-start justify-between gap-2 rounded-lg border border-[#E5E4EB] bg-white px-2 py-1.5 text-[11px]"
-                      >
-                        <div className="min-w-0">
-                          <span className="font-mono font-medium text-[#5E46B5]">
-                            {(cut.startMs / 1000).toFixed(1)}s–
-                            {(cut.endMs / 1000).toFixed(1)}s
-                          </span>{" "}
-                          <span className="text-[#777582]">· {cut.reason}</span>
-                          {cut.textSnippet && (
-                            <p className="truncate italic text-[#24232B]">
-                              &ldquo;{cut.textSnippet}&rdquo;
-                            </p>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => onRemoveProposalCut(idx)}
-                          title="Keep this segment"
-                          className="shrink-0 rounded p-0.5 text-[#777582] hover:bg-[#F1F2F7] hover:text-[#24232B]"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+            {pendingProposal.plan.operations.some((op) => op.type !== "cut_segment") && (
+              <div className="mt-2 rounded-lg border border-[#E5E4EB] bg-white px-2.5 py-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-[#777582]">Other changes</span>
+                <ul className="mt-1 space-y-1 text-[11px] leading-relaxed text-[#24232B]">
+                  {pendingProposal.plan.operations.filter((op) => op.type !== "cut_segment").map((op, index) => <li key={`${op.type}-${index}`}>{formatProposedOperation(op)}</li>)}
+                </ul>
+              </div>
+            )}
 
-            {pendingProposal.plan.warnings?.map((w, idx) => (
+            {pendingProposal.plan.proposedCuts && pendingProposal.plan.proposedCuts.length > 0 && (
+              <section className="mt-4" aria-label="Suggested cuts">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h4 className="text-xs font-semibold text-[#30283b]">Suggested cuts</h4>
+                  <span className="rounded-full bg-white px-2 py-1 text-[10px] font-medium text-[#6b5d7e]">{pendingProposal.plan.proposedCuts.length} to review</span>
+                </div>
+                <p className="mt-1.5 text-[11px] leading-relaxed text-[#625b6b]">Select the parts to remove. Uncertain cuts start unchecked.{pendingProposal.plan.operations.some((op) => op.type === "remove_silence") && " Pause removal may still affect this area."}</p>
+                <ul className="mt-2 max-h-64 space-y-2 overflow-y-auto pr-1">
+                  {pendingProposal.plan.proposedCuts.map((cut, idx) => {
+                    const key = `${cut.startMs}-${cut.endMs}`;
+                    return (
+                      <li key={`${key}-${idx}`} className={`rounded-xl border bg-white p-2.5 transition-colors ${reviewedCut === key ? "border-[#8a74cf] shadow-[0_0_0_1px_#d8cef2]" : "border-[#e7e2ef]"}`}>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-[#75668f]"><Scissors className="h-3 w-3" aria-hidden="true" /> Cut {idx + 1}</div>
+                            <p className="mt-1 font-mono text-xs font-semibold tabular-nums text-[#30283b]">{(cut.startMs / 1000).toFixed(3)}s – {(cut.endMs / 1000).toFixed(3)}s</p>
+                          </div>
+                          <span className="shrink-0 rounded-md bg-[#f4f1f9] px-1.5 py-1 text-[10px] text-[#675978]">{((cut.endMs - cut.startMs) / 1000).toFixed(2)}s</span>
+                        </div>
+                        <p className="mt-1.5 text-[11px] leading-relaxed text-[#625b6b]">{cut.reason}</p>
+                        {cut.confidence === "medium" && <p className="mt-1 text-[10px] font-medium text-[#87520e]">Uncertain · listen closely</p>}
+                        {cut.textSnippet && <p className="mt-1 break-words text-[11px] italic leading-relaxed text-[#30283b]">“{cut.textSnippet}”</p>}
+                        <div className="mt-2 flex items-center gap-2 border-t border-[#f0edf4] pt-2">
+                          <button type="button" onClick={() => { setReviewedCut(key); onReviewCut(cut.startMs); }} aria-label={`Listen to proposed cut from ${(cut.startMs / 1000).toFixed(3)} to ${(cut.endMs / 1000).toFixed(3)} seconds`} className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-semibold text-[#5e46a5] hover:bg-[#f2eef9] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7058C7]">Original <ArrowUpRight className="h-3 w-3" aria-hidden="true" /></button>
+                          {projectId && pendingProposal.plan.baseRevisionNumber !== undefined && <button type="button"
+                            onClick={() => { onPausePreview(); setAudition({ startMs: cut.startMs, endMs: cut.endMs }); }}
+                            className="min-h-8 rounded-lg px-2 text-[11px] font-semibold text-[#5e46a5] hover:bg-[#f2eef9]">Preview cut</button>}
+                          <label className="ml-auto flex min-h-8 cursor-pointer items-center gap-2 text-[11px] font-semibold text-[#514a5b]"><input type="checkbox" checked={pendingProposal.selection?.[key] ?? cut.confidence === "high"} onChange={(event) => onSelectCut(key, event.target.checked)} aria-label={`Remove section from ${cut.startMs / 1000} to ${cut.endMs / 1000} seconds`} />Remove</label>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            )}
+
+            {warnings.map((w, idx) => (
               <p
                 key={`warn-${idx}`}
                 className="mt-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
@@ -403,15 +474,15 @@ export function VoiceAssistantPanel({
                 onClick={onCancelProposal}
                 className="rounded-lg border border-[#E5E4EB] bg-white px-3 py-1.5 text-xs font-medium text-[#777582] hover:bg-[#F1F2F7] hover:text-[#24232B]"
               >
-                Cancel
+                Discard plan
               </button>
               <button
                 type="button"
-                disabled={isBusy || pendingProposal.plan.operations.length === 0}
+                disabled={isBusy || operations.length === 0}
                 onClick={onConfirmProposal}
                 className="rounded-lg bg-[#7058C7] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#5E46B5] disabled:opacity-45"
               >
-                Confirm &amp; Apply
+                Apply reviewed edit
               </button>
             </div>
           </div>
@@ -425,27 +496,9 @@ export function VoiceAssistantPanel({
           </div>
         )}
 
-        <div ref={historyEndRef} />
-      </div>
 
-      {/* Suggested Commands (hidden when reviewing a proposal to keep composer roomy) */}
-      {!pendingProposal && (
-        <div className="shrink-0 border-t border-[#E5E4EB] bg-[#F8F9FC] px-4 py-2">
-          <div className="flex flex-wrap gap-1.5">
-            {SUGGESTED_COMMANDS.map((cmd) => (
-              <button
-                key={cmd}
-                type="button"
-                disabled={!hasProject || isListening || isBusy}
-                onClick={() => onPickSuggestion(cmd)}
-                className="rounded-full border border-[#E5E4EB] bg-white px-2.5 py-1 text-[11px] text-[#24232B] transition hover:border-[#7058C7] hover:bg-[#EEE9FA]/40 disabled:opacity-45"
-              >
-                {cmd}
-              </button>
-            ))}
-          </div>
         </div>
-      )}
+      </div>
 
       {/* Pinned Voice Recorder & Wispr Flow Command Composer */}
       <div className="shrink-0 border-t border-[#E5E4EB] bg-white p-3.5">
@@ -473,7 +526,7 @@ export function VoiceAssistantPanel({
           ) : (
             <>
               <Mic className="h-4 w-4" />
-              Speak Edit Command
+              Speak your edit
             </>
           )}
         </button>
@@ -495,7 +548,9 @@ export function VoiceAssistantPanel({
           }}
           className="space-y-2"
         >
+          <label htmlFor="edit-command" className="sr-only">Describe your edit</label>
           <textarea
+            id="edit-command"
             rows={2}
             disabled={!hasProject || isListening}
             value={commandText}
@@ -526,7 +581,7 @@ export function VoiceAssistantPanel({
                 Clear
               </button>
             ) : (
-              <span className="text-[11px] text-[#777582]">Enter to submit</span>
+              <span className="text-[11px] text-[#777582]">Enter to apply · Shift + Enter for a new line</span>
             )}
 
             <button
@@ -542,13 +597,15 @@ export function VoiceAssistantPanel({
               ) : (
                 <>
                   <Send className="h-3.5 w-3.5" />
-                  Apply Edit
+                  Apply edit
                 </>
               )}
             </button>
           </div>
         </form>
       </div>
+      {audition && projectId && pendingProposal?.plan.baseRevisionNumber !== undefined &&
+        <CutAudition projectId={projectId} revision={pendingProposal.plan.baseRevisionNumber} {...audition} onClose={() => setAudition(null)} />}
     </aside>
   );
 }

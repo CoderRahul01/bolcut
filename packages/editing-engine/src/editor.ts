@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, rename, unlink } from "node:fs/promises";
+import { copyFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   ExecutableEditOperation,
@@ -74,6 +74,7 @@ async function runFfmpegWithProgress(
     onProgress?: ProgressCallback;
     minPct?: number;
     maxPct?: number;
+    cwd?: string;
   },
 ): Promise<void> {
   const ffmpegCmd = getBinaryCommand("ffmpeg");
@@ -104,6 +105,7 @@ async function runFfmpegWithProgress(
     {
       timeoutMs: options.timeoutMs ?? 240_000,
       signal: options.signal,
+      cwd: options.cwd,
       onStdoutLine: (line) => {
         if (!options.onProgress) return;
         const outUs = parseProgressMicroseconds(line);
@@ -195,6 +197,7 @@ function buildConcatArgs(
     videoFilter?: string | null;
     audioFilter?: string | null;
     purpose?: RenderPurpose;
+    seekEachSegment?: boolean;
   } = {},
 ): string[] {
   const purpose = options.purpose ?? "preview";
@@ -230,14 +233,21 @@ function buildConcatArgs(
   const concatInputs: string[] = [];
 
   segments.forEach((seg, idx) => {
-    const startSec = msToSecondsString(seg.startMs);
-    const endSec = msToSecondsString(seg.endMs);
+    const input = options.seekEachSegment ? idx : 0;
+    const offset = options.seekEachSegment ? seg.startMs : 0;
+    const startSec = msToSecondsString(seg.startMs - offset);
+    const endSec = msToSecondsString(seg.endMs - offset);
     filterParts.push(
-      `[0:v]trim=start=${startSec}:end=${endSec},setpts=PTS-STARTPTS,${baseScale}[v${idx}]`,
+      `[${input}:v]trim=start=${startSec}:end=${endSec},setpts=PTS-STARTPTS,${baseScale}[v${idx}]`,
     );
     if (hasAudio) {
+      // Non-overlapping microfades soften cut joins without changing timeline length.
+      const fadeMs = Math.min(5, Math.floor((seg.endMs - seg.startMs) / 4));
+      const fadeIn = idx > 0 && fadeMs > 0 ? `,afade=t=in:st=0:d=${msToSecondsString(fadeMs)}` : "";
+      const fadeOut = idx < segments.length - 1 && fadeMs > 0
+        ? `,afade=t=out:st=${msToSecondsString(seg.endMs - seg.startMs - fadeMs)}:d=${msToSecondsString(fadeMs)}` : "";
       filterParts.push(
-        `[0:a]atrim=start=${startSec}:end=${endSec},asetpts=PTS-STARTPTS[a${idx}]`,
+        `[${input}:a]atrim=start=${startSec}:end=${endSec},asetpts=PTS-STARTPTS${fadeIn}${fadeOut}[a${idx}]`,
       );
       concatInputs.push(`[v${idx}][a${idx}]`);
     } else {
@@ -265,8 +275,9 @@ function buildConcatArgs(
 
   const args = [
     "-y",
-    "-i",
-    inputPath,
+    ...(options.seekEachSegment
+      ? segments.flatMap((seg) => ["-ss", msToSecondsString(seg.startMs), "-t", msToSecondsString(seg.endMs - seg.startMs), "-i", inputPath])
+      : ["-i", inputPath]),
     "-filter_complex",
     filterParts.join(";"),
     "-map",
@@ -277,6 +288,18 @@ function buildConcatArgs(
   }
   args.push(...buildEncodeArgs(hasAudio, preset, crf), outputPath);
   return args;
+}
+
+/** Render the join with the same trim and fade filters used for the approved edit. */
+export async function renderCutAudition(input: string, output: string, metadata: VideoMetadata, cut: TimeRangeMs, signal: AbortSignal) {
+  const duration = durationSecToMs(metadata.durationSec);
+  const segments = [
+    { startMs: Math.max(0, cut.startMs - 1500), endMs: cut.startMs },
+    { startMs: cut.endMs, endMs: Math.min(duration, cut.endMs + 1500) },
+  ].filter((part) => part.endMs - part.startMs >= Math.ceil(1000 / (metadata.fps || 24)));
+  if (!segments.length) throw new Error("There is too little footage on either side to preview this cut.");
+  const args = buildConcatArgs(input, output, segments, metadata.hasAudio, metadata, { seekEachSegment: true });
+  await spawnProcess(getBinaryCommand("ffmpeg"), args, { signal, timeoutMs: 30_000 });
 }
 
 export async function detectSilenceIntervalsMs(
@@ -386,7 +409,7 @@ function mergeCloseKeepRanges(ranges: readonly TimeRangeMs[]): TimeRangeMs[] {
   const merged: TimeRangeMs[] = [];
   for (const seg of sorted) {
     const last = merged[merged.length - 1];
-    if (last && seg.startMs - last.endMs < 150) {
+    if (last && seg.startMs <= last.endMs) {
       last.endMs = Math.max(last.endMs, seg.endMs);
     } else {
       merged.push({ ...seg });
@@ -456,10 +479,10 @@ function subtractCutsFromKeepRanges(
         next.push(seg);
         continue;
       }
-      if (cut.startMs - seg.startMs > 40) {
+      if (cut.startMs > seg.startMs) {
         next.push({ startMs: seg.startMs, endMs: cut.startMs });
       }
-      if (seg.endMs - cut.endMs > 40) {
+      if (seg.endMs > cut.endMs) {
         next.push({ startMs: cut.endMs, endMs: seg.endMs });
       }
     }
@@ -582,6 +605,12 @@ async function executeSingleBatchPass(
       }
     }
     keepRanges = subtractCutsFromKeepRanges(keepRanges, cuts);
+    if (keepRanges.some((range) => range.endMs - range.startMs < 80)) {
+      throw new EditValidationError(
+        "The selected cuts leave a segment shorter than 0.08s. Adjust the cuts to preserve that segment.",
+        "KEPT_SEGMENT_TOO_SHORT",
+      );
+    }
   }
 
   const hasOtherSubstantiveEdits =
@@ -893,7 +922,33 @@ export async function exportProjectMp4(params: {
   revisionsOperations?: ReadonlyArray<readonly ExecutableEditOperation[]>;
   signal?: AbortSignal;
   onProgress?: ProgressCallback;
+  captionSrt?: string;
 }): Promise<VideoMetadata> {
+  if (params.captionSrt) {
+    // Use a generated relative filename in a controlled working directory so
+    // user text and paths never become FFmpeg filter expressions.
+    const directory = path.resolve(params.tmpDir);
+    const id = randomUUID();
+    const captionName = `captions-${id}.srt`;
+    const captionPath = path.join(directory, captionName);
+    const basePath = path.join(directory, `caption-base-${id}.mp4`);
+    const renderedPath = path.join(directory, `caption-render-${id}.mp4`);
+    try {
+      await writeFile(captionPath, params.captionSrt, "utf8");
+      const base = await exportProjectMp4({ ...params, outputPath: basePath, captionSrt: undefined, onProgress: params.onProgress ? (pct, stage) => params.onProgress?.(Math.round(pct * 0.75), stage) : undefined });
+      await runFfmpegWithProgress([
+        "-y", "-i", basePath,
+        "-vf", `subtitles=filename=${captionName}:force_style='FontName=Noto Sans,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00130D18,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=25'`,
+        "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "copy", "-movflags", "+faststart", renderedPath,
+      ], durationSecToMs(base.durationSec), { cwd: directory, timeoutMs: 360_000, signal: params.signal, stage: "Adding captions", minPct: 75, maxPct: 98, onProgress: params.onProgress });
+      await moveAtomically(renderedPath, params.outputPath);
+      const verified = await probeVideo(params.outputPath);
+      params.onProgress?.(100, "Export complete");
+      return verified;
+    } finally {
+      await Promise.all([captionPath, basePath, renderedPath].map((file) => unlink(file).catch(() => undefined)));
+    }
+  }
   const revisions = (params.revisionsOperations ?? []).filter((ops) => ops.length > 0);
   if (params.originalInputPath && params.originalMetadata && revisions.length > 0) {
     const tempOutputs: string[] = [];

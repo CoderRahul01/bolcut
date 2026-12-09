@@ -10,16 +10,18 @@ export function formatBytes(bytes: number): string {
 
 export function formatTimecode(seconds: number): string {
   const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
-  const mins = Math.floor(safe / 60);
-  const secs = safe % 60;
+  const rounded = Math.round(safe * 10) / 10;
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
   return `${String(mins).padStart(2, "0")}:${secs.toFixed(1).padStart(4, "0")}`;
 }
 
 export function formatDurationCompact(seconds: number): string {
   const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
   if (safe >= 60) {
-    const mins = Math.floor(safe / 60);
-    const secs = Math.round(safe % 60);
+    const rounded = Math.round(safe);
+    const mins = Math.floor(rounded / 60);
+    const secs = rounded % 60;
     return `${mins}:${String(secs).padStart(2, "0")}`;
   }
   return `${safe.toFixed(1)}s`;
@@ -63,5 +65,19 @@ export function formatOperationBullet(op: EditOperation): string {
     }
     case "undo":
       return "Restored previous project revision.";
+  }
+}
+
+export function formatProposedOperation(op: EditOperation): string {
+  switch (op.type) {
+    case "trim_start": return `Trim the first ${formatSec(op.durationMs)}.`;
+    case "trim_end": return `Trim the last ${formatSec(op.durationMs)}.`;
+    case "cut_segment": return `Cut ${formatSec(op.startMs)} to ${formatSec(op.endMs)}.`;
+    case "remove_silence": return "Remove detected pauses.";
+    case "normalize_audio": return `Balance audio to ${op.targetLufs} LUFS.`;
+    case "reduce_noise": return `Reduce background noise (${op.strength}).`;
+    case "zoom": return `Zoom ${op.scale}× from ${formatSec(op.startMs)} to ${formatSec(op.endMs)}.`;
+    case "set_aspect_ratio": return `Set ${op.aspectRatio} framing (${op.framing}).`;
+    case "undo": return "Restore the previous revision.";
   }
 }

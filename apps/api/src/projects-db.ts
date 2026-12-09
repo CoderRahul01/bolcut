@@ -19,6 +19,7 @@ import {
   type VideoMetadata,
   type VideoTranscript,
   type VideoTranscriptStatus,
+  type CaptionCorrection,
 } from "@bolcut/shared";
 import { z } from "zod";
 import type { VideoRepository } from "./db.js";
@@ -64,6 +65,7 @@ interface RenderJobRow {
   command_text: string | null;
   created_at: string;
   updated_at: string;
+  caption_version: number | null;
 }
 
 interface VideoTranscriptRow {
@@ -163,6 +165,18 @@ export class ProjectRepository {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS caption_corrections (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        segment_index INTEGER NOT NULL, word_index INTEGER NOT NULL,
+        source_start_ms INTEGER NOT NULL, source_end_ms INTEGER NOT NULL,
+        original_text TEXT NOT NULL, text TEXT NOT NULL,
+        PRIMARY KEY (project_id, segment_index, word_index)
+      );
+      CREATE TABLE IF NOT EXISTS project_ai_preferences (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     const cols = this.db
@@ -175,11 +189,17 @@ export class ProjectRepository {
     if (!colNames.has("progress_stage")) {
       this.db.exec("ALTER TABLE render_jobs ADD COLUMN progress_stage TEXT");
     }
+    if (!colNames.has("caption_version")) {
+      this.db.exec("ALTER TABLE render_jobs ADD COLUMN caption_version INTEGER");
+    }
     const projectCols = this.db
       .prepare("PRAGMA table_info(projects)")
       .all() as Array<{ name: string }>;
     if (!projectCols.some((c) => c.name === "session_id")) {
       this.db.exec("ALTER TABLE projects ADD COLUMN session_id TEXT");
+    }
+    if (!projectCols.some((c) => c.name === "caption_version")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN caption_version INTEGER NOT NULL DEFAULT 0");
     }
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_projects_session_id ON projects (session_id)");
   }
@@ -345,11 +365,16 @@ export class ProjectRepository {
       .prepare("SELECT * FROM render_jobs WHERE project_id = ? ORDER BY created_at DESC LIMIT 1")
       .get(projectId) as unknown as RenderJobRow | undefined;
 
+    const version = this.db.prepare("SELECT caption_version FROM projects WHERE id = ?").get(projectId) as unknown as { caption_version: number };
+    const exportIsStale = latestJobRow?.kind === "export" && latestJobRow.status === "succeeded" &&
+      (latestJobRow.target_revision_number !== project.activeRevisionNumber ||
+       (latestJobRow.caption_version === null || latestJobRow.caption_version !== version.caption_version));
+
     return {
       project,
       revisions,
       activeRevision,
-      latestJob: latestJobRow ? this.mapJob(latestJobRow).job : null,
+      latestJob: latestJobRow && !exportIsStale ? this.mapJob(latestJobRow).job : null,
     };
   }
 
@@ -419,8 +444,8 @@ export class ProjectRepository {
           `INSERT INTO render_jobs (
             id, project_id, kind, status, target_revision_number,
             storage_rel_path, download_filename, error, progress_pct, progress_stage,
-            operations_json, command_text, created_at, updated_at
-          ) VALUES (?, ?, ?, 'queued', NULL, NULL, NULL, NULL, 0, 'Queued', ?, ?, ?, ?)`,
+            operations_json, command_text, created_at, updated_at, caption_version
+          ) VALUES (?, ?, ?, 'queued', NULL, NULL, NULL, NULL, 0, 'Queued', ?, ?, ?, ?, (SELECT caption_version FROM projects WHERE id = ?))`,
         )
         .run(
           id,
@@ -430,6 +455,7 @@ export class ProjectRepository {
           params.commandText,
           now,
           now,
+          params.projectId,
         );
 
       this.db
@@ -691,6 +717,35 @@ export class ProjectRepository {
       .get(videoId) as unknown as VideoTranscriptRow | undefined;
     if (!row) return null;
     return this.mapTranscript(row);
+  }
+
+  public getCaptionCorrections(projectId: string): CaptionCorrection[] {
+    return this.db.prepare(`SELECT segment_index AS segmentIndex, word_index AS wordIndex, source_start_ms AS sourceStartMs, source_end_ms AS sourceEndMs, original_text AS originalText, text FROM caption_corrections WHERE project_id = ? ORDER BY segment_index, word_index`).all(projectId) as unknown as CaptionCorrection[];
+  }
+
+  public getProjectAiProvider(projectId: string): "claude" | "openrouter-free" | "nemotron-free" | null {
+    const row = this.db.prepare("SELECT provider FROM project_ai_preferences WHERE project_id = ?").get(projectId) as { provider: string } | undefined;
+    return row?.provider === "claude" || row?.provider === "openrouter-free" || row?.provider === "nemotron-free" ? row.provider : null;
+  }
+
+  public setProjectAiProvider(projectId: string, provider: "claude" | "openrouter-free" | "nemotron-free" | null): void {
+    if (!provider) {
+      this.db.prepare("DELETE FROM project_ai_preferences WHERE project_id = ?").run(projectId);
+      return;
+    }
+    this.db.prepare("INSERT INTO project_ai_preferences (project_id, provider, updated_at) VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET provider = excluded.provider, updated_at = excluded.updated_at").run(projectId, provider, new Date().toISOString());
+  }
+
+  public saveCaptionCorrection(projectId: string, correction: CaptionCorrection): void {
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare(`INSERT INTO caption_corrections (project_id, segment_index, word_index, source_start_ms, source_end_ms, original_text, text) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, segment_index, word_index) DO UPDATE SET source_start_ms = excluded.source_start_ms, source_end_ms = excluded.source_end_ms, original_text = excluded.original_text, text = excluded.text`).run(projectId, correction.segmentIndex, correction.wordIndex, correction.sourceStartMs, correction.sourceEndMs, correction.originalText, correction.text);
+      this.db.prepare("UPDATE projects SET caption_version = caption_version + 1 WHERE id = ?").run(projectId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   public upsertVideoTranscriptProcessing(videoId: string): VideoTranscript {
