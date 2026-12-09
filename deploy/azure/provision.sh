@@ -19,7 +19,7 @@ if az vm show --subscription "$AZURE_SUBSCRIPTION_ID" -g "$group" -n "$vm" --out
   exit 1
 fi
 az vm create --subscription "$AZURE_SUBSCRIPTION_ID" -g "$group" -n "$vm" --location "$region" \
-  --image Ubuntu2404 --size "${AZURE_VM_SIZE:-Standard_B2ms}" --os-disk-size-gb 64 \
+  --image Ubuntu2404 --size "${AZURE_VM_SIZE:-Standard_B2as_v2}" --os-disk-size-gb 64 --storage-sku StandardSSD_LRS \
   --admin-username bolcutadmin --generate-ssh-keys --nsg-rule NONE \
   --public-ip-sku Standard --public-ip-address-dns-name "$label" --custom-data "$config" --output none
 az vm open-port --subscription "$AZURE_SUBSCRIPTION_ID" -g "$group" -n "$vm" --port 80,443 --priority 1010 --output none
