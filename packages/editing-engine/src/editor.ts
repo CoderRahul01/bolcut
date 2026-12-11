@@ -712,6 +712,21 @@ async function executeSingleOperation(
   const evenW = Math.max(2, Math.floor(currentMeta.width / 2) * 2);
   const evenH = Math.max(2, Math.floor(currentMeta.height / 2) * 2);
 
+  if (op.animation === "smooth") {
+    const start = op.startMs / 1000;
+    const end = op.endMs / 1000;
+    const transition = Math.min(0.4, (end - start) / 2);
+    const amount = op.scale - 1;
+    const factor = `1+${amount}*max(0\,min(1\,min((t-${start})/${transition}\,(${end}-t)/${transition})))`;
+    const filter = `scale=w='trunc(${evenW}*(${factor})/2)*2':h='trunc(${evenH}*(${factor})/2)*2':eval=frame:flags=lanczos,crop=${evenW}:${evenH}:(iw-ow)/2:(ih-oh)/2,setsar=1`;
+    await runFfmpegWithProgress(
+      ["-y", "-i", inputPath, "-vf", filter, ...buildEncodeArgs(currentMeta.hasAudio, preset, crf), outputPath],
+      durationMs,
+      { timeoutMs, signal: options.signal, stage: "Animating zoom", onProgress: options.onProgress },
+    );
+    return [{ startMs: 0, endMs: durationMs }];
+  }
+
   const segments: Array<{ startMs: number; endMs: number; zoomed: boolean }> = [];
   if (op.startMs > 30) {
     segments.push({ startMs: 0, endMs: op.startMs, zoomed: false });

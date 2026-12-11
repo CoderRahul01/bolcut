@@ -124,6 +124,7 @@ export function LeftToolRail({
   const [zoomStartSec, setZoomStartSec] = useState("1");
   const [zoomEndSec, setZoomEndSec] = useState("3");
   const [zoomScale, setZoomScale] = useState("1.35");
+  const [smoothZoom, setSmoothZoom] = useState(true);
 
   // Audio state
   const [noiseStrength, setNoiseStrength] =
@@ -531,6 +532,7 @@ export function LeftToolRail({
                       />
                     </label>
                   </div>
+                  <label className="flex items-center gap-2 text-xs text-[#51475b]"><input type="checkbox" checked={smoothZoom} onChange={(event) => setSmoothZoom(event.target.checked)} /> Smooth zoom in and out</label>
                   <button
                     type="button"
                     disabled={!canEdit}
@@ -539,7 +541,7 @@ export function LeftToolRail({
                       const endMs = Math.round(Number(zoomEndSec) * 1000);
                       const scale = Number(zoomScale) || 1.25;
                       onApplyOperations(
-                        [{ type: "zoom", startMs, endMs, scale }],
+                        [{ type: "zoom", startMs, endMs, scale, animation: smoothZoom ? "smooth" : "instant" }],
                         `Zoom ${scale}x (${zoomStartSec}s–${zoomEndSec}s)`,
                       );
                     }}

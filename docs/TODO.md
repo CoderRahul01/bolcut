@@ -116,3 +116,4 @@
 - [x] Render a before-approval join audition using the hard-cut filters. On the founder recording the local browser decoded the 3-second audition at 375, 390, 768, 1024 and 1440 px. Escape returned to review and no edit or export request was made.
 - [x] Verify an isolated captioned founder export with the combined speech planner and selected high-confidence cuts. The source hash was preserved.
 - [ ] Verify Azure subscription sign-in, publicly reachable HTTPS, restored backups, sustained concurrent uploads and long-video workloads before general availability.
+- [x] Add an optional smooth zoom with an in-and-out ramp using the same operation for preview and export. Test plan: render the 87-second Hackoctober recording, decode its output and run the engine suite. Audible and perceptual sync remain to be reviewed.

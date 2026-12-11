@@ -53,6 +53,7 @@ export const ZoomOperationSchema = z
     startMs: z.number().int().nonnegative(),
     endMs: z.number().int().positive(),
     scale: z.number().min(1.05).max(3.0).default(1.25),
+    animation: z.enum(["instant", "smooth"]).optional(),
   })
   .refine((op) => op.endMs > op.startMs, {
     message: "zoom endMs must be greater than startMs.",
