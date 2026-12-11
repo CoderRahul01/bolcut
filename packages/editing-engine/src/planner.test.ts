@@ -59,12 +59,13 @@ test("detects elongated fillers at transcript boundaries without shaving isolate
       { start: 0, end: 0.4, text: "Ummmm", words: [{ word: "Ummmm", startMs: 0, endMs: 400 }] },
       { start: 0.6, end: 1.6, text: "hello uhhhh", words: [
         { word: "hello", startMs: 600, endMs: 1000 },
-        { word: "uhhhh", startMs: 1200, endMs: 1600 },
+        { word: "uhhmmm", startMs: 1200, endMs: 4500 },
       ] },
     ], error: null, createdAt: "", updatedAt: "",
   };
   const cuts = findFillerWordCuts(transcript, SAMPLE_META);
-  assert.deepEqual(cuts.map(({ startMs, endMs }) => [startMs, endMs]), [[0, 400], [1200, 1600]]);
+  assert.deepEqual(cuts.map(({ startMs, endMs }) => [startMs, endMs]), [[0, 400], [1200, 4500]]);
+  assert.equal(cuts[1]?.confidence, "medium");
 });
 
 test("plans English, Hindi, and Hinglish commands into typed operations", () => {

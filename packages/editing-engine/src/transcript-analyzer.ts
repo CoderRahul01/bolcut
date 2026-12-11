@@ -120,6 +120,11 @@ const TWO_WORD_FILLER_PHRASES = new Set([
   "kind of",
 ]);
 
+function isVocalHesitation(token: string): boolean {
+  return SINGLE_FILLER_WORDS.has(token) ||
+    /^(?:u+(?:h+m*|m+)|e+r+m*|a+h+|h+m+|m{2,}|अ+ं+|उ+ह+)$/.test(token);
+}
+
 function normalizeToken(word: string): string {
   return word
     .toLowerCase()
@@ -147,7 +152,9 @@ export function findFillerWordCuts(
       if (!norm) continue;
 
       const durMs = w.endMs - w.startMs;
-      if (durMs < 50 || durMs > 2500) continue;
+      const vocal = isVocalHesitation(norm);
+      const sustained = vocal && durMs > 2500;
+      if (durMs < 50 || (!vocal && durMs > 2500)) continue;
 
       const prevNorm = i > 0 ? normalizeToken(words[i - 1]!.word) : "";
       const nextNorm = i + 1 < words.length ? normalizeToken(words[i + 1]!.word) : "";
@@ -165,10 +172,10 @@ export function findFillerWordCuts(
       let reason: string | null = null;
       let confidence: "high" | "medium" = "high";
 
-      if (SINGLE_FILLER_WORDS.has(norm) || /^(?:u+m+|u+h+|e+r+m?|a+h+|h+m+)$/.test(norm)) {
+      if (vocal) {
         reason = `Spoken filler ("${norm}")`;
         // Whisper's token confidence is evidence, not a guarantee that this is a filler.
-        confidence = w.probability !== undefined && w.probability < 0.75 ? "medium" : "high";
+        confidence = sustained || (w.probability !== undefined && w.probability < 0.75) ? "medium" : "high";
       } else if (
         nextNorm &&
         TWO_WORD_FILLER_PHRASES.has(`${norm} ${nextNorm}`) &&
@@ -250,6 +257,7 @@ export function findFillerWordCuts(
     const last = merged[merged.length - 1];
     if (last && cut.startMs <= last.endMs) {
       last.endMs = Math.max(last.endMs, cut.endMs);
+      if (cut.confidence === "medium") last.confidence = "medium";
       last.textSnippet = [last.textSnippet, cut.textSnippet]
         .filter(Boolean)
         .join(" ");

@@ -170,8 +170,8 @@ export function VideoPreview({
       )}
 
       {/* Video Player Canvas */}
-      <div className="flex min-h-0 w-full flex-1 items-center justify-center">
-        <div className="relative flex max-h-full max-w-full items-center justify-center">
+      <div className="flex min-h-0 w-full flex-1 items-center justify-center" style={{ containerType: "size" }}>
+        <div className="relative flex max-h-full max-w-full items-center justify-center" style={metadata ? { width: `min(100cqw, ${100 * metadata.width / metadata.height}cqh)`, aspectRatio: `${metadata.width} / ${metadata.height}` } : undefined}>
         <video
           ref={videoRef}
           key={mediaSrc}
@@ -187,7 +187,7 @@ export function VideoPreview({
           onError={() =>
             setMediaError("Could not load preview media stream from backend.")
           }
-          className="max-h-full max-w-full cursor-pointer rounded-xl border border-[#E5E4EB] bg-[#16151B] object-contain shadow-sm"
+          className="h-full w-full max-h-full max-w-full cursor-pointer rounded-xl border border-[#E5E4EB] bg-[#16151B] object-contain shadow-sm"
         />
         <CaptionOverlay cue={captionCues.find((cue) => currentTimeSec * 1000 >= cue.start && currentTimeSec * 1000 < cue.end)} disabled={isRendering || isLoadingProject} onPause={() => videoRef.current?.pause()} onSave={onSaveCaption} onEditingChange={onCaptionEditingChange} />
         </div>
