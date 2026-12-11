@@ -158,6 +158,19 @@ test("FFmpeg engine executes trim, middle cut, audio ops, zoom, aspect ratio, si
       `Expected silence removal to shorten 6s clip, got ${silenceRes.metadata.durationSec}`,
     );
 
+    // The animated zoom must retain the whole timeline and its audio.
+    const animatedOut = path.join(dir, "animated.mp4");
+    const animated = await applyEditOperations({
+      inputPath: srcAv,
+      outputPath: animatedOut,
+      tmpDir: tmpWork,
+      inputMetadata: srcMeta,
+      operations: [{ type: "zoom", startMs: 1000, endMs: 3000, scale: 1.4, animation: "smooth" }],
+    });
+    assert.equal(animated.metadata.hasAudio, true);
+    assert.ok(Math.abs(animated.metadata.durationSec - srcMeta.durationSec) < 0.12);
+    assert.deepEqual(animated.timelineMap, [{ sourceStartMs: 0, sourceEndMs: 6000, outputStartMs: 0, outputEndMs: 6000 }]);
+
     // 4. Audio normalize + reduce noise + zoom + set_aspect_ratio (9:16)
     const stylizedOut = path.join(dir, "reel.mp4");
     const styleRes = await applyEditOperations({
