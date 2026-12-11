@@ -198,6 +198,10 @@ export function VoiceAssistantPanel({
     interactionState === "transcribing" ||
     interactionState === "planning" ||
     interactionState === "rendering";
+  const uncheckedVocalCuts = (pendingProposal?.plan.proposedCuts ?? []).filter((cut) =>
+    cut.reason.startsWith("Spoken filler") &&
+    !(pendingProposal?.selection?.[`${cut.startMs}-${cut.endMs}`] ?? cut.confidence === "high")
+  );
   const operations = pendingProposal ? selectedReviewOperations(pendingProposal.plan, pendingProposal.selection) : [];
   const warnings = (pendingProposal?.plan.warnings ?? []).filter((warning) => !warning.startsWith(SHORT_SECTION_WARNING_PREFIX));
   const shortSections = shortKeptSegmentsWarning(operations, Math.round((durationSec ?? 0) * 1000));
@@ -420,6 +424,11 @@ export function VoiceAssistantPanel({
                   <span className="rounded-full bg-white px-2 py-1 text-[10px] font-medium text-[#6b5d7e]">{pendingProposal.plan.proposedCuts.length} to review</span>
                 </div>
                 <p className="mt-1.5 text-[11px] leading-relaxed text-[#625b6b]">Select the parts to remove. Uncertain cuts start unchecked.{pendingProposal.plan.operations.some((op) => op.type === "remove_silence") && " Pause removal may still affect this area."}</p>
+                {uncheckedVocalCuts.length > 0 && <button type="button"
+                  onClick={() => uncheckedVocalCuts.forEach((cut) => onSelectCut(`${cut.startMs}-${cut.endMs}`, true))}
+                  className="mt-2 rounded-lg border border-[#d6cce5] px-3 py-2 text-xs font-semibold text-[#514064]">
+                  Select {uncheckedVocalCuts.length} remaining vocal {uncheckedVocalCuts.length === 1 ? "filler" : "fillers"}
+                </button>}
                 <ul className="mt-2 max-h-64 space-y-2 overflow-y-auto pr-1">
                   {pendingProposal.plan.proposedCuts.map((cut, idx) => {
                     const key = `${cut.startMs}-${cut.endMs}`;
